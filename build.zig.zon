@@ -1,0 +1,7 @@
+.{
+    .name = .sdn,
+    .version = "0.0.1",
+    .minimum_zig_version = "0.17.0",
+    .paths = .{""},
+    .fingerprint = 0x26dede7b151db4e,
+}

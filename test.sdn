@@ -1,0 +1,111 @@
+//! This is the doccomment describing the document.
+//! The document itself is either an object or a list.
+//! A list document is written as [ ... ] at the top level.
+
+// this is an object literal
+// it describes the "meta" field of the root object which itself is an object.
+// <fieldname>: { <object fields>... },
+// and
+// <fieldname>{ <object fields>... }
+// are equivalent. the latter is preferred.
+meta{
+
+  // fields can be on the same line if separated by a comma.
+  // this should generally be avoided and ONLY exists for
+  // files that need to be compressed (e.g. when sending over the network)
+  name: "showcase", version: "3",
+
+  /// this field references the other two fields to construct a formatted
+  /// joint string of the name and the version.
+  /// references always start at the root.
+  fullName: "$meta.name-$meta.version",
+
+  description: "$this.is.a.symbol.reference, however $this.is#.a.reference which only references this.is",
+
+  // a literal dollar sign has to be escaped
+  price: "\$value",
+}
+
+// making the description string correct
+this{
+  // fields can be either separated by line or by comma. however formatting tools are free to
+  // collapse objects into one line if the last field does not have a comma
+  is{ a{ symbol{ reference: "hello" } } },
+}
+
+
+
+// the use keyword imports a module as a private field. meaning, it will not show up in the root object from the callers view.
+use std
+// use can also be used for custom private fields or shortcuts:
+use math: std.math
+
+// assuming std.units.cm is of type literal this enables '42cm' to be a 'length' type
+use cm: std.units.cm
+use pt: std.units.pt
+
+
+use util{
+  default_size: 69pt,
+  is_experimental: true,
+}
+
+app{
+  // a use inside an object is only visible inside app and its children
+  use os: std.os
+
+  // the if keyword only works when each branch represents a value
+  name: if (util.is_experimental) "$meta.name-experimental" else meta.name,
+
+  // this is a function call
+  size: math.pow(2, util.default_size),
+
+  supported: switch (os.current) {
+    .linux, .windows => true,
+    else => false,
+  },
+
+  // exposes the private binding as a public field.
+  // `os: os` would work as well, since os is already bound in this scope.
+  os: use os,
+
+  // null handling and boolean operators work like in zig
+  theme: os.theme orelse "dark",
+  fancy: !util.is_experimental and (os.current == .linux or os.current == .windows),
+
+  // multiline strings work like in zig. the newline between lines is kept.
+  // they support references and the usual escapes (\n, \x00, \$, ...).
+  license:
+    \\$meta.name is released under the "MIT License"
+    \\Copyright (c) 2026, costs \$0
+  ,
+
+  // raw strings have no escapes and no interpolation. useful for paths and regexes.
+  pattern:
+    #\\^C:\\Users\\[a-z]+$
+    #\\$not.a.reference
+  ,
+}
+
+
+data{
+
+}
+
+// matrix is a list of lists (2d list).
+// list items are always separated by commas.
+matrix: [
+  [ 1, 2, 3, 4, 5 ],
+  [ 2, 3, 4, 5, 6 ],
+  [ 3, 4, 5, 6, 7 ],
+  [ 4, 5, 6, 7, 8 ],
+]
+
+// std.screen{ <fields> }
+// is the shorthand form of an function call with an single object parameter:
+// e.g.
+// std.screen({ <fields> })
+screen: std.screen{
+
+
+}
