@@ -88,7 +88,6 @@ pub fn main(init: std.process.Init) !void {
             try sdn_lsp.runStdio(init.gpa, io, .{
                 .libraries = setup.libraries,
                 .schema = setup.schema,
-                .schema_loader = &setup.loader,
             });
             return;
         } else {
@@ -210,19 +209,24 @@ fn buildLibraries(
         const std_lib = try libs.add(arena, "std", "");
         std_lib.* = try sdn.createStdLibrary(arena, .{ .environ = environ });
     }
-    const types_lib = try libs.add(arena, "types", "");
+    // `types` and `lib` are only for library files.
+    const types_lib = try arena.create(sdn.Library);
     types_lib.* = try sdn.createTypesLibrary(arena);
     const lib_state = try arena.create(sdn.libfile.Lib);
     lib_state.* = .{ .io = io };
-    const lib_lib = try libs.add(arena, "lib", "");
+    const lib_lib = try arena.create(sdn.Library);
     lib_lib.* = try lib_state.library(arena);
 
     // Library files may use the libraries loaded before them.
     for (options.lib_files.items) |file| {
         const source = Io.Dir.cwd().readFileAllocOptions(io, file.path, arena, .unlimited, .of(u8), 0) catch |err|
             fatal("cannot read library '{s}': {t}", .{ file.path, err });
+        var file_libraries: std.ArrayList(sdn.Library.Named) = .empty;
+        try file_libraries.appendSlice(arena, try libs.named(arena));
+        try file_libraries.append(arena, .{ .name = "types", .library = types_lib });
+        try file_libraries.append(arena, .{ .name = "lib", .library = lib_lib });
         var message: []const u8 = "";
-        const loaded = sdn.libfile.load(arena, source, file.path, try libs.named(arena), &message) catch |err| switch (err) {
+        const loaded = sdn.libfile.load(arena, source, file.path, file_libraries.items, &message) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidLibrary => fatal("{s}", .{message}),
         };
@@ -252,34 +256,41 @@ fn buildLibraries(
     return libs.named(arena);
 }
 
-/// Libraries and schema for evaluating documents.
+/// Libraries, schema and file access for evaluating documents.
 const Setup = struct {
     libraries: []const sdn.Library.Named,
-    /// From `--schema`.
+    /// From `--schema`; the document's own schema has no effect then.
     schema: ?*const sdn.Type,
-    /// For `use std.schema{ ... }`.
-    loader: sdn.SchemaLoader,
+    files: *const sdn.analysis.DiskFiles,
+    io: Io,
 };
 
 fn buildSetup(arena: std.mem.Allocator, io: Io, environ: *const std.process.Environ.Map, options: Options) !Setup {
     const libraries = try buildLibraries(arena, io, environ, options);
-    const file_loader = try arena.create(sdn.schema.FileLoader);
-    file_loader.* = .{ .io = io, .libraries = libraries };
+    const files = try arena.create(sdn.analysis.DiskFiles);
+    files.* = .{ .io = io };
     var schema: ?*const sdn.Type = null;
     if (options.schema) |path| {
         const source = Io.Dir.cwd().readFileAllocOptions(io, path, arena, .unlimited, .of(u8), 0) catch |err|
             fatal("cannot read schema '{s}': {t}", .{ path, err });
+        // Schemas see `std` and `types`.
+        var schema_libraries: std.ArrayList(sdn.Library.Named) = .empty;
+        for (libraries) |lib| if (std.mem.eql(u8, lib.name, "std")) try schema_libraries.append(arena, lib);
+        const types_lib = try arena.create(sdn.Library);
+        types_lib.* = try sdn.createTypesLibrary(arena);
+        try schema_libraries.append(arena, .{ .name = "types", .library = types_lib });
         var message: []const u8 = "";
-        schema = sdn.schema.load(arena, source, path, libraries, &message) catch |err| switch (err) {
+        schema = sdn.schema.load(arena, source, path, schema_libraries.items, &message) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidSchema => fatal("{s}", .{message}),
         };
     }
-    return .{ .libraries = libraries, .schema = schema, .loader = file_loader.loader() };
+    return .{ .libraries = libraries, .schema = schema, .files = files, .io = io };
 }
 
-/// Parses, resolves, evaluates and (with a schema) checks an SDN file.
-/// Prints all errors and returns null if there were any.
+/// Parses, configures, resolves, evaluates and checks an SDN file (see
+/// `sdn.analysis`). Prints all errors and returns the checked value, or
+/// null if there were errors.
 fn evaluateSdn(
     arena: std.mem.Allocator,
     err_out: *Io.Writer,
@@ -287,34 +298,32 @@ fn evaluateSdn(
     source: [:0]const u8,
     setup: Setup,
 ) !?sdn.Value {
-    const libraries = setup.libraries;
-    const tree = try arena.create(sdn.Ast);
-    tree.* = try sdn.Ast.parse(arena, source);
+    const result = try sdn.analysis.analyze(arena, source, .{
+        .libraries = setup.libraries,
+        .schema = setup.schema,
+        .files = setup.files.files(),
+        .base_dir = std.fs.path.dirname(path) orelse ".",
+        .io = setup.io,
+        // `sdn check` also checks schema and library files.
+        .builtins_by_use = true,
+    });
+    const tree = result.tree;
     var diagnostics: Diagnostics = .{ .w = err_out, .tree = tree, .path = path };
 
     for (tree.errors) |err| try diagnostics.report(err, sdn.Ast.renderError, tree.*);
+    for (result.config_errors) |err| try diagnostics.report(err, renderConfigError, {});
     if (diagnostics.count != 0) return null;
+    for (result.sema.errors) |err| try diagnostics.report(err, sdn.Sema.renderError, result.sema.*);
+    if (diagnostics.count != 0) return null;
+    if (result.result) |r| for (r.errors) |err| try diagnostics.report(err, renderMessage, {});
+    if (diagnostics.count != 0) return null;
+    for (result.schema_issues) |issue| try diagnostics.reportIssue(issue);
+    if (diagnostics.count != 0) return null;
+    return result.checked;
+}
 
-    const sema = try arena.create(sdn.Sema);
-    sema.* = try sdn.Sema.analyze(arena, tree, .{ .libraries = libraries });
-    for (sema.errors) |err| try diagnostics.report(err, sdn.Sema.renderError, sema.*);
-    if (diagnostics.count != 0) return null;
-
-    const result = try sdn.Eval.evaluate(arena, tree, sema, .{
-        .libraries = libraries,
-        .base_dir = std.fs.path.dirname(path) orelse ".",
-        .schema_loader = &setup.loader,
-        .schema_set = setup.schema != null,
-    });
-    for (result.errors) |err| try diagnostics.report(err, renderMessage, {});
-    if (diagnostics.count != 0) return null;
-
-    const schema = setup.schema orelse sdn.schema.fromDirectives(tree, result) orelse return result.value;
-    var issues: std.ArrayList(sdn.schema.Issue) = .empty;
-    const checked = try sdn.schema.check(arena, result.value, schema, &issues);
-    for (issues.items) |issue| try diagnostics.reportIssue(issue);
-    if (diagnostics.count != 0) return null;
-    return checked;
+fn renderConfigError(_: void, err: sdn.analysis.Message, w: *Io.Writer) Io.Writer.Error!void {
+    try w.writeAll(err.text);
 }
 
 fn renderMessage(_: void, err: sdn.Eval.Error, w: *Io.Writer) Io.Writer.Error!void {

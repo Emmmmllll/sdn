@@ -21,6 +21,7 @@ const Allocator = std.mem.Allocator;
 const Ast = @import("Ast.zig");
 const Sema = @import("Sema.zig");
 const Eval = @import("Eval.zig");
+const analysis = @import("analysis.zig");
 const Library = @import("Library.zig");
 const stdlib = @import("stdlib.zig");
 const Value = @import("Value.zig").Value;
@@ -35,6 +36,15 @@ pub const Options = struct {
     ignore_unknown_fields: bool = false,
     /// Receives the error messages when `eval` fails.
     diagnostics: ?*Diagnostics = null,
+    /// Reads library files named in the document's `std.config`. Without it,
+    /// documents that name files fail.
+    files: ?analysis.Files = null,
+    /// The document's directory, for the paths in `std.config`.
+    base_dir: []const u8 = ".",
+    /// Don't load the libraries the document configures.
+    ignore_document_libraries: bool = false,
+    /// Runs `.shell(...)` executions in configured library files.
+    io: ?std.Io = null,
 };
 
 pub const Error = Allocator.Error || error{InvalidDocument};
@@ -102,60 +112,54 @@ pub fn eval(comptime T: type, gpa: Allocator, source: [:0]const u8, options: Opt
         arena.deinit();
         gpa.destroy(arena);
     }
-    // The tree and the evaluated values are only needed until the
-    // conversion is done.
-    var work: std.heap.ArenaAllocator = .init(gpa);
-    defer work.deinit();
-    const w = work.allocator();
+    // Everything lives in the result's arena: `sdn.Value` fields may point
+    // into libraries.
+    const a = arena.allocator();
     const diag = options.diagnostics;
 
-    const tree = try w.create(Ast);
-    tree.* = try Ast.parse(w, source);
-    if (tree.errors.len != 0) {
-        if (diag) |d| for (tree.errors) |err| {
-            var buf: std.Io.Writer.Allocating = .init(w);
+    var libraries: std.ArrayList(Library.Named) = .empty;
+    try libraries.appendSlice(a, options.libraries);
+    if (options.add_std) {
+        const std_lib = try a.create(Library);
+        std_lib.* = try stdlib.createStdLibrary(a, options.std_config);
+        try libraries.append(a, .{ .name = "std", .library = std_lib });
+    }
+
+    // `T` is the schema, so the document's schema has no effect.
+    const result = try analysis.analyze(a, source, .{
+        .libraries = libraries.items,
+        .ignore_document_schema = true,
+        .ignore_document_libraries = options.ignore_document_libraries,
+        .files = options.files,
+        .base_dir = options.base_dir,
+        .io = options.io,
+    });
+    const tree = result.tree;
+    if (diag) |d| {
+        for (tree.errors) |err| {
+            var buf: std.Io.Writer.Allocating = .init(a);
             tree.renderError(err, &buf.writer) catch return error.OutOfMemory;
             try d.add(tree, err.token, "{s}", .{buf.written()});
-        };
-        return error.InvalidDocument;
-    }
-
-    // `std` lives in the result arena, because `sdn.Value` fields may point
-    // into it.
-    var libraries: std.ArrayList(Library.Named) = .empty;
-    try libraries.appendSlice(w, options.libraries);
-    if (options.add_std) {
-        const std_lib = try arena.allocator().create(Library);
-        std_lib.* = try stdlib.createStdLibrary(arena.allocator(), options.std_config);
-        try libraries.append(w, .{ .name = "std", .library = std_lib });
-    }
-
-    const sema = try w.create(Sema);
-    sema.* = try Sema.analyze(w, tree, .{ .libraries = libraries.items });
-    if (sema.errors.len != 0) {
-        if (diag) |d| for (sema.errors) |err| {
-            var buf: std.Io.Writer.Allocating = .init(w);
-            sema.renderError(err, &buf.writer) catch return error.OutOfMemory;
+        }
+        for (result.sema.errors) |err| {
+            var buf: std.Io.Writer.Allocating = .init(a);
+            result.sema.renderError(err, &buf.writer) catch return error.OutOfMemory;
             try d.add(tree, err.token, "{s}", .{buf.written()});
-        };
-        return error.InvalidDocument;
+        }
+        for (result.config_errors) |err| try d.add(tree, err.token, "{s}", .{err.text});
+        // Unresolved names fail again when evaluated; report them once.
+        if (result.sema.errors.len == 0) if (result.result) |r| for (r.errors) |err| try d.add(tree, err.token, "{s}", .{err.message});
     }
-
-    // `T` is the schema, so `use std.schema{ ... }` is not allowed.
-    const result = try Eval.evaluate(w, tree, sema, .{ .libraries = libraries.items, .schema_set = true });
-    if (result.errors.len != 0) {
-        if (diag) |d| for (result.errors) |err| try d.add(tree, err.token, "{s}", .{err.message});
-        return error.InvalidDocument;
-    }
+    if (result.hasErrors()) return error.InvalidDocument;
 
     var c: Converter = .{
-        .arena = arena.allocator(),
-        .work = w,
+        .arena = a,
+        .work = a,
         .tree = tree,
         .diagnostics = diag,
         .ignore_unknown_fields = options.ignore_unknown_fields,
     };
-    const value = try c.convert(T, result.value);
+    const value = try c.convert(T, result.result.?.value);
     return .{ .arena = arena, .value = value };
 }
 
@@ -636,8 +640,11 @@ test "libraries" {
     try testing.expectEqualStrings("unknown library 'std'", diag.messages.items[0].text);
 }
 
-test "a document can't choose its own schema" {
-    try expectEvalError(struct { a: u8 }, "use std.schema{ file: \"x.sdn\" }\na: 1", "1:5: the program reading this document already sets a schema\n");
+test "the document's schema has no effect" {
+    // `T` is the schema; the document's isn't even read.
+    const parsed = try eval(struct { a: u8 }, testing.allocator, "use std.config{ schema: .file(\"x.sdn\") }\na: 1", .{});
+    defer parsed.deinit();
+    try testing.expectEqual(@as(u8, 1), parsed.value.a);
 }
 
 test "list documents" {

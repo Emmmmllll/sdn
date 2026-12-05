@@ -13,8 +13,8 @@ const Eval = @import("Eval.zig");
 const Library = @import("Library.zig");
 const Value = @import("Value.zig").Value;
 const Type = @import("Value.zig").Type;
-const SchemaLoader = @import("Value.zig").SchemaLoader;
 const schema = @import("schema.zig");
+const analysis = @import("analysis.zig");
 
 /// A byte range in the source.
 pub const Loc = struct {
@@ -45,39 +45,37 @@ pub const Completion = struct {
     kind: Kind,
     detail: []const u8 = "",
     documentation: []const u8 = "",
+    /// What to insert, if not the label.
+    insert_text: ?[]const u8 = null,
 
-    pub const Kind = enum { field, variable, module, function, unit, constant, keyword };
+    pub const Kind = enum { field, variable, module, function, unit, constant, keyword, enum_member };
 };
 
-pub const Options = struct {
-    /// Libraries documents can `use`. Must outlive the document.
-    libraries: []const Library.Named = &.{},
-    /// A schema set by the program; documents can't choose their own then.
-    schema: ?*const Type = null,
-    /// Loads files for `use std.schema{ file: ... }`.
-    schema_loader: ?*const SchemaLoader = null,
-    /// The document's directory, for relative schema paths.
-    base_dir: ?[]const u8 = null,
-};
+pub const Options = analysis.Options;
 
 /// A parsed, resolved and (if possible) evaluated document. Owns its memory.
 pub const Document = struct {
     arena: std.heap.ArenaAllocator,
     source: [:0]const u8,
-    tree: Ast,
-    sema: Sema,
+    tree: *const Ast,
+    sema: *const Sema,
     /// Null if the document has syntax errors.
     result: ?Eval.Result,
     libraries: []const Library.Named,
+    /// The schema the document is checked against, if any.
+    schema: ?*const Type = null,
+    /// Problems with what `std.config` names.
+    config_errors: []const analysis.Message = &.{},
     /// Problems found by checking the document against its schema.
     schema_issues: []const schema.Issue = &.{},
+    /// The parent of each node reachable from the root.
+    parents: []Node.Index,
     /// For each token, the node it names (0 for none): field and `use`
     /// names, identifiers, field accesses, units and enum literals.
     token_nodes: []Node.Index,
 
-    /// Analyzes `text`.
+    /// Analyzes `text` (see `analysis.zig`). Libraries must outlive the document.
     pub fn init(gpa: Allocator, text: []const u8, options: Options) Allocator.Error!*Document {
-        const libraries = options.libraries;
         const doc = try gpa.create(Document);
         errdefer gpa.destroy(doc);
         doc.* = .{
@@ -86,33 +84,30 @@ pub const Document = struct {
             .tree = undefined,
             .sema = undefined,
             .result = null,
-            .libraries = libraries,
+            .libraries = options.libraries,
             .token_nodes = undefined,
+            .parents = undefined,
         };
         errdefer doc.arena.deinit();
         const a = doc.arena.allocator();
 
         doc.source = try a.dupeSentinel(u8, text, 0);
-        doc.tree = try Ast.parse(a, doc.source);
-        doc.sema = try Sema.analyze(a, &doc.tree, .{ .libraries = libraries });
-        // Evaluate even with name errors, so hover still shows values for
-        // the rest of the document.
-        if (doc.tree.errors.len == 0) {
-            const result = try Eval.evaluate(a, &doc.tree, &doc.sema, .{
-                .libraries = libraries,
-                .base_dir = options.base_dir,
-                .schema_loader = options.schema_loader,
-                .schema_set = options.schema != null,
-            });
-            doc.result = result;
-            if (result.errors.len == 0) {
-                if (options.schema orelse schema.fromDirectives(&doc.tree, result)) |s| {
-                    var issues: std.ArrayList(schema.Issue) = .empty;
-                    _ = try schema.check(a, result.value, s, &issues);
-                    doc.schema_issues = issues.items;
-                }
-            }
-        }
+        // Evaluates even with name errors, so hover still shows values for
+        // the rest of the document, and keeps the configured schema while
+        // the document doesn't parse.
+        const result = try analysis.analyze(a, doc.source, options);
+        doc.tree = result.tree;
+        doc.sema = result.sema;
+        doc.result = result.result;
+        doc.libraries = result.libraries;
+        doc.schema = result.schema;
+        doc.config_errors = result.config_errors;
+        doc.schema_issues = result.schema_issues;
+
+        doc.parents = try a.alloc(Node.Index, doc.tree.nodes.len);
+        @memset(doc.parents, no_parent);
+        doc.parents[0] = 0;
+        doc.setParents(0);
 
         doc.token_nodes = try a.alloc(Node.Index, doc.tree.tokens.len);
         @memset(doc.token_nodes, 0);
@@ -129,6 +124,16 @@ pub const Document = struct {
             }
         }
         return doc;
+    }
+
+    const no_parent = std.math.maxInt(Node.Index);
+
+    fn setParents(doc: *Document, node: Node.Index) void {
+        var it = doc.tree.children(node);
+        while (it.next()) |child| {
+            doc.parents[child] = node;
+            doc.setParents(child);
+        }
     }
 
     pub fn deinit(doc: *Document) void {
@@ -178,6 +183,135 @@ pub const Document = struct {
         return null;
     }
 
+    // -- Schema positions ---------------------------------------------------------
+
+    /// The type `node` (a field, object, list element or value) is expected
+    /// to have: from the schema, or from the parameter of the function the
+    /// surrounding object is passed to (`lib.function{ ... }`).
+    fn expectedType(doc: *const Document, arena: Allocator, node: Node.Index) Allocator.Error!?*const Type {
+        var reversed: std.ArrayList(Ast.PathSegment) = .empty;
+        var n = node;
+        const base: *const Type = while (true) {
+            if (n == 0) break doc.schema orelse return null;
+            const parent = doc.parents[n];
+            if (parent == no_parent) return null;
+            switch (doc.tag(n)) {
+                .field => {
+                    try reversed.append(arena, .{ .field = doc.tree.identifierName(doc.mainToken(n)) });
+                    // Fields sit in objects or the root; anything else isn't data.
+                    if (doc.tag(parent) != .object and doc.tag(parent) != .root) return null;
+                },
+                else => switch (doc.tag(parent)) {
+                    // The value of a field: the field adds the name.
+                    .field, .root, .root_list => {},
+                    .list => {
+                        const index = std.mem.indexOfScalar(Node.Index, doc.tree.containerItems(parent), n).?;
+                        try reversed.append(arena, .{ .index = index });
+                    },
+                    .call_object => {
+                        if (doc.data(parent).rhs != n) return null;
+                        break doc.paramType(doc.data(parent).lhs, 0) orelse return null;
+                    },
+                    .call => {
+                        const call = doc.tree.extraData(doc.data(parent).rhs, Node.Call);
+                        const args = doc.tree.extraRange(call.args_start, call.args_end);
+                        const index = std.mem.indexOfScalar(Node.Index, args, n) orelse return null;
+                        break doc.paramType(doc.data(parent).lhs, index) orelse return null;
+                    },
+                    else => return null,
+                },
+            }
+            n = parent;
+        };
+        std.mem.reverse(Ast.PathSegment, reversed.items);
+        return typeAt(base, reversed.items);
+    }
+
+    /// The type of parameter `index` of the function `callee` names.
+    fn paramType(doc: *const Document, callee: Node.Index, index: usize) ?*const Type {
+        const function = doc.calleeFunction(callee) orelse return null;
+        const params = function.params orelse return null;
+        return if (index < params.len) params[index] else null;
+    }
+
+    fn calleeFunction(doc: *const Document, callee: Node.Index) ?*const @import("Value.zig").Function {
+        const value: Value = switch (doc.sema.targets[callee]) {
+            .member => |m| m.value,
+            .library => |lib| .{ .library = lib },
+            .field, .use => |decl| blk: {
+                const result = doc.result orelse return null;
+                break :blk result.declValue(decl) orelse return null;
+            },
+            .none => return null,
+        };
+        const resolved = value.resolved();
+        return if (resolved == .function) resolved.function else null;
+    }
+
+    /// The type at `path` below `base`.
+    fn typeAt(base: *const Type, path: []const Ast.PathSegment) ?*const Type {
+        var t = base;
+        for (path) |segment| {
+            t = unwrapOptional(t);
+            t = switch (segment) {
+                .field => |name| switch (t.kind) {
+                    .@"struct", .@"union" => |fields| for (fields) |f| {
+                        if (std.mem.eql(u8, f.name, name)) break f.type;
+                    } else return null,
+                    else => return null,
+                },
+                .index => switch (t.kind) {
+                    .list => |element| element,
+                    else => return null,
+                },
+            };
+        }
+        return t;
+    }
+
+    fn unwrapOptional(t: *const Type) *const Type {
+        return switch (t.kind) {
+            .optional => |inner| inner,
+            else => t,
+        };
+    }
+
+    /// The fields an object of this type can have.
+    fn fieldsOf(t: *const Type) ?[]const Type.Field {
+        return switch (unwrapOptional(t).kind) {
+            .@"struct", .@"union" => |fields| fields,
+            else => null,
+        };
+    }
+
+    /// The expected field (name, type, doc) that `field_node` fills in.
+    fn schemaField(doc: *const Document, arena: Allocator, field_node: Node.Index) Allocator.Error!?Type.Field {
+        const container = doc.parents[field_node];
+        if (container == no_parent) return null;
+        const fields = fieldsOf(try doc.expectedType(arena, container) orelse return null) orelse return null;
+        const name = doc.tree.identifierName(doc.mainToken(field_node));
+        for (fields) |f| if (std.mem.eql(u8, f.name, name)) return f;
+        return null;
+    }
+
+    /// The innermost object around `offset`, or the root (0).
+    fn containerAt(doc: *const Document, offset: usize) Node.Index {
+        var best: Node.Index = 0;
+        var best_size: usize = std.math.maxInt(usize);
+        for (doc.tree.nodes.items(.tag), 0..) |t, i| {
+            const node: Node.Index = @intCast(i);
+            if (t != .object or doc.parents[node] == no_parent) continue;
+            const close = doc.tree.extraData(doc.data(node).lhs, Node.Container).close;
+            const start = doc.tokenLoc(doc.mainToken(node)).end;
+            const end = doc.tokenLoc(close).start;
+            if (offset >= start and offset <= end and end - start < best_size) {
+                best = node;
+                best_size = end - start;
+            }
+        }
+        return best;
+    }
+
     // -- Diagnostics --------------------------------------------------------------
 
     pub fn diagnostics(doc: *const Document, arena: Allocator) Allocator.Error![]const Diagnostic {
@@ -200,6 +334,9 @@ pub const Document = struct {
             if (!duplicate) try list.append(arena, .{ .loc = doc.tokenLoc(err.token), .severity = .@"error", .message = err.message });
         };
 
+        for (doc.config_errors) |err| {
+            try list.append(arena, .{ .loc = doc.tokenLoc(err.token), .severity = .@"error", .message = err.text });
+        }
         for (doc.schema_issues) |issue| {
             const loc: Loc = if (doc.tree.locatePath(issue.path)) |token| doc.tokenLoc(token) else .{ .start = 0, .end = 0 };
             var w: std.Io.Writer.Allocating = .init(arena);
@@ -391,6 +528,7 @@ pub const Document = struct {
         out.writeAll("\n```") catch return error.OutOfMemory;
 
         // Doc comments.
+        const has_docs = doc.tree.firstDocComment(decl) != null;
         if (doc.tree.firstDocComment(decl)) |first| {
             out.writeAll("\n\n") catch return error.OutOfMemory;
             var t = first;
@@ -399,6 +537,18 @@ pub const Document = struct {
                 out.print("{s}\n", .{std.mem.trim(u8, text, " ")}) catch return error.OutOfMemory;
             }
         }
+
+        // What the schema expects here.
+        if (doc.tag(decl) == .field) if (try doc.schemaField(arena, decl)) |f| {
+            out.print("\n\nSchema: {s}", .{schema.describe(f.type)}) catch return error.OutOfMemory;
+            if (f.type.default) |default| {
+                out.writeAll(", default `") catch return error.OutOfMemory;
+                writePreview(out, default, 0) catch return error.OutOfMemory;
+                out.writeAll("`") catch return error.OutOfMemory;
+            }
+            // The schema's doc, unless the field documents itself.
+            if (!has_docs and f.doc.len != 0) out.print("\n\n{s}", .{f.doc}) catch return error.OutOfMemory;
+        };
         return w.written();
     }
 
@@ -433,14 +583,39 @@ pub const Document = struct {
     /// Completions for the cursor at `offset`. Works on the text before the
     /// cursor, so it also works while the line doesn't parse.
     pub fn completions(doc: *const Document, arena: Allocator, offset: usize) Allocator.Error![]const Completion {
+        const end = @min(offset, doc.source.len);
         // The path being typed, e.g. `std.math.po` or `meta.`.
-        var start = @min(offset, doc.source.len);
+        var start = end;
         while (start > 0 and (std.ascii.isAlphanumeric(doc.source[start - 1]) or doc.source[start - 1] == '_' or doc.source[start - 1] == '.')) start -= 1;
-        const path = doc.source[start..@min(offset, doc.source.len)];
-        // Enum literals and numbers (units) have no completions yet.
-        if (path.len != 0 and (path[0] == '.' or std.ascii.isDigit(path[0]))) return &.{};
+        const path = doc.source[start..end];
 
         var list: std.ArrayList(Completion) = .empty;
+
+        // The text since the start of the current item: `name: .fa` or `na`.
+        var item_start = start;
+        while (item_start > 0 and switch (doc.source[item_start - 1]) {
+            '\n', '{', ',' => false,
+            else => true,
+        }) item_start -= 1;
+        const item = std.mem.trimStart(u8, doc.source[item_start..end], " \t\r");
+
+        // A field name: offer the schema's missing fields.
+        if (isName(item)) {
+            if (try doc.fieldCompletions(arena, doc.containerAt(offset), &list)) return list.items;
+        }
+        // The start of a value: offer what the schema allows.
+        if (std.mem.indexOfScalar(u8, item, ':')) |colon| {
+            const name = std.mem.trim(u8, item[0..colon], " \t");
+            const value = std.mem.trimStart(u8, item[colon + 1 ..], " \t");
+            if (isName(name) and (value.len == 0 or (value[0] == '.' and isName(value[1..])) or isName(value))) {
+                const has_dot = value.len != 0 and value[0] == '.';
+                try doc.valueCompletions(arena, doc.containerAt(offset), name, has_dot, &list);
+                if (has_dot) return list.items;
+            }
+        }
+
+        // Enum literals and numbers (units) have no other completions.
+        if (path.len != 0 and (path[0] == '.' or std.ascii.isDigit(path[0]))) return list.items;
         const last_dot = std.mem.lastIndexOfScalar(u8, path, '.') orelse {
             try doc.topLevelCompletions(arena, &list);
             return list.items;
@@ -451,6 +626,53 @@ pub const Document = struct {
         while (segments.next()) |name| place = doc.memberPlace(place, name, 0);
         try doc.memberCompletions(arena, place, &list);
         return list.items;
+    }
+
+    /// Fields of the schema type of `container` that it doesn't have yet.
+    /// Returns false if there is no schema for it.
+    fn fieldCompletions(doc: *const Document, arena: Allocator, container: Node.Index, list: *std.ArrayList(Completion)) Allocator.Error!bool {
+        if (doc.tag(container) != .object and doc.tag(container) != .root) return false;
+        const fields = fieldsOf(try doc.expectedType(arena, container) orelse return false) orelse return false;
+        const items = if (container == 0) doc.tree.rootItems() else doc.tree.containerItems(container);
+        for (fields) |f| {
+            const present = for (items) |item| {
+                if (doc.tag(item) == .field and std.mem.eql(u8, doc.tree.identifierName(doc.mainToken(item)), f.name)) break true;
+            } else false;
+            if (present) continue;
+            const is_object = unwrapOptional(f.type).kind == .@"struct";
+            try list.append(arena, .{
+                .label = f.name,
+                .kind = .field,
+                .detail = schema.describe(f.type),
+                .documentation = f.doc,
+                .insert_text = try std.fmt.allocPrint(arena, "{s}{s}", .{ f.name, if (is_object) "{" else ": " }),
+            });
+        }
+        return true;
+    }
+
+    /// Values allowed for the field `name` in `container`: enum literals,
+    /// union fields without payload, bools, null.
+    fn valueCompletions(doc: *const Document, arena: Allocator, container: Node.Index, name: []const u8, has_dot: bool, list: *std.ArrayList(Completion)) Allocator.Error!void {
+        const fields = fieldsOf(try doc.expectedType(arena, container) orelse return) orelse return;
+        const t = for (fields) |f| {
+            if (std.mem.eql(u8, f.name, name)) break f.type;
+        } else return;
+        if (t.kind == .optional and !has_dot) try list.append(arena, .{ .label = "null", .kind = .keyword });
+        const prefix = if (has_dot) "" else ".";
+        switch (unwrapOptional(t).kind) {
+            .@"enum" => |names| for (names) |n| {
+                try list.append(arena, .{ .label = try std.fmt.allocPrint(arena, "{s}{s}", .{ prefix, n }), .kind = .enum_member });
+            },
+            .@"union" => |union_fields| for (union_fields) |f| {
+                if (f.type.kind == .void) try list.append(arena, .{ .label = try std.fmt.allocPrint(arena, "{s}{s}", .{ prefix, f.name }), .kind = .enum_member, .documentation = f.doc });
+            },
+            .bool => if (!has_dot) {
+                try list.append(arena, .{ .label = "true", .kind = .keyword });
+                try list.append(arena, .{ .label = "false", .kind = .keyword });
+            },
+            else => {},
+        }
     }
 
     fn topLevelCompletions(doc: *const Document, arena: Allocator, list: *std.ArrayList(Completion)) Allocator.Error!void {
@@ -485,10 +707,16 @@ pub const Document = struct {
             writePreview(&w.writer, value, 0) catch return error.OutOfMemory;
             detail = w.written();
         };
+        const name = doc.tree.identifierName(doc.declName(decl));
+        var insert: ?[]const u8 = null;
+        if (doc.result) |result| if (result.declValue(decl)) |value| {
+            if (value.resolved() == .function) insert = try callInsert(arena, name, value.resolved().function);
+        };
         return .{
-            .label = doc.tree.identifierName(doc.declName(decl)),
+            .label = name,
             .kind = if (is_use) .variable else .field,
             .detail = detail,
+            .insert_text = insert,
         };
     }
 
@@ -587,6 +815,7 @@ pub const Document = struct {
                         },
                         .detail = member.value.kindName(),
                         .documentation = member.doc,
+                        .insert_text = if (member.value == .function) try callInsert(arena, name, member.value.function) else null,
                     });
                 }
                 if (lib.value) |own| try doc.memberCompletions(arena, placeOfValue(own), list);
@@ -598,6 +827,27 @@ pub const Document = struct {
         }
     }
 };
+
+/// How a function is called: `name{` if it takes a single object, else `name(`.
+fn callInsert(arena: Allocator, name: []const u8, function: *const @import("Value.zig").Function) Allocator.Error![]const u8 {
+    const takes_object = if (function.params) |params| params.len == 1 and unwrapType(params[0]).kind == .@"struct" else false;
+    return std.fmt.allocPrint(arena, "{s}{s}", .{ name, if (takes_object) "{" else "(" });
+}
+
+fn unwrapType(t: *const Type) *const Type {
+    return switch (t.kind) {
+        .optional => |inner| inner,
+        else => t,
+    };
+}
+
+/// Whether `text` is empty or a plain name (letters, digits, `_`).
+fn isName(text: []const u8) bool {
+    for (text, 0..) |c, i| {
+        if (!(std.ascii.isAlphabetic(c) or c == '_' or (i != 0 and std.ascii.isDigit(c)))) return false;
+    }
+    return true;
+}
 
 /// A short SDN-like preview of a value, cut off when it gets long.
 pub fn writePreview(w: *std.Io.Writer, value: Value, depth: usize) std.Io.Writer.Error!void {
@@ -803,6 +1053,115 @@ test "schema problems are diagnostics" {
     try testing.expectEqualStrings("port: 10 is more than the maximum 9", diags[0].message);
     try testing.expectEqualStrings("port", doc.source[diags[0].loc.start..diags[0].loc.end]);
     try testing.expectEqualStrings("missing field 'name'", diags[1].message);
+}
+
+test "schema completion and hover" {
+    var t: TestDoc = undefined;
+    t.lib = try stdlib.createStdLibrary(testing.allocator, .{});
+    defer t.lib.deinit(testing.allocator);
+    var types_lib = try schema.createTypesLibrary(testing.allocator);
+    defer types_lib.deinit(testing.allocator);
+    t.arena = .init(testing.allocator);
+    defer t.arena.deinit();
+    const a = t.arena.allocator();
+    const libs: []const Library.Named = &.{ .{ .name = "std", .library = &t.lib }, .{ .name = "types", .library = &types_lib } };
+    var message: []const u8 = "";
+    const s = try schema.load(a,
+        \\use types
+        \\/// The display name.
+        \\name: types.string
+        \\port: types.int{ default: 80 }
+        \\mode: types.enum(.fast, .safe)
+        \\debug: types.bool
+        \\owner: types.optional(types.string)
+        \\window: types.struct{ width: types.int, height: types.int }
+        \\backend: types.union{ none: types.void, file: types.string }
+    , "s.sdn", libs, &message);
+
+    const source =
+        \\name: "x"
+        \\window{ width: 1, }
+        \\mode: .
+        \\debug: 
+        \\backend: 
+        \\
+    ;
+    const doc = try Document.init(testing.allocator, source, .{ .libraries = libs, .schema = s });
+    defer doc.deinit();
+    const labels = struct {
+        fn labels(arena: Allocator, items: []const Completion) ![]const u8 {
+            var out: std.ArrayList(u8) = .empty;
+            for (items) |item| {
+                try out.appendSlice(arena, item.label);
+                try out.append(arena, ' ');
+            }
+            return out.items;
+        }
+    }.labels;
+    const at = struct {
+        fn at(text: []const u8, needle: []const u8) usize {
+            return std.mem.indexOf(u8, text, needle).? + needle.len;
+        }
+    }.at;
+
+    // Field names the schema still expects, at the root and in `window`.
+    const root_fields = try doc.completions(a, source.len);
+    try testing.expectEqualStrings("port debug owner backend ", try labels(a, root_fields));
+    try testing.expectEqualStrings("port: ", root_fields[0].insert_text.?);
+    try testing.expectEqualStrings("height ", try labels(a, try doc.completions(a, at(source, "width: 1, "))));
+    // Values.
+    try testing.expectEqualStrings("fast safe ", try labels(a, try doc.completions(a, at(source, "mode: ."))));
+    try testing.expect(std.mem.startsWith(u8, try labels(a, try doc.completions(a, at(source, "debug: "))), "true false "));
+    try testing.expect(std.mem.startsWith(u8, try labels(a, try doc.completions(a, at(source, "backend: "))), ".none "));
+
+    // Hover shows the schema's type and doc.
+    const hover_text = (try doc.hover(a, 1)).?;
+    try testing.expect(std.mem.indexOf(u8, hover_text, "Schema: a string") != null);
+    try testing.expect(std.mem.indexOf(u8, hover_text, "The display name.") != null);
+}
+
+test "fields of builtin functions" {
+    var std_lib = try stdlib.createStdLibrary(testing.allocator, .{});
+    defer std_lib.deinit(testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const options: Options = .{ .libraries = &.{.{ .name = "std", .library = &std_lib }}, .builtins_by_use = true };
+    const labels = struct {
+        fn labels(alloc: Allocator, items: []const Completion) ![]const u8 {
+            var out: std.ArrayList(u8) = .empty;
+            for (items) |item| {
+                try out.appendSlice(alloc, item.insert_text orelse item.label);
+                try out.append(alloc, ' ');
+            }
+            return out.items;
+        }
+    }.labels;
+
+    // A library file: the fields of `lib.function{ ... }`.
+    const source = "use lib\nuse types\nf: lib.function{ returns: types.int, }\n";
+    const doc = try Document.init(testing.allocator, source, options);
+    defer doc.deinit();
+    const inside = std.mem.indexOf(u8, source, "int, ").? + "int, ".len;
+    try testing.expectEqualStrings("params:  doc:  run:  ", try labels(a, try doc.completions(a, inside)));
+    // Hover shows the option's doc.
+    const hover_text = (try doc.hover(a, std.mem.indexOf(u8, source, "returns").?)).?;
+    try testing.expect(std.mem.indexOf(u8, hover_text, "The result type.") != null);
+    // Functions taking one object complete with `{`, others with `(`.
+    const members = try labels(a, try doc.completions(a, std.mem.indexOf(u8, source, "lib.").? + 4));
+    try testing.expectEqualStrings("function{ unit{ namespace{ ", members);
+
+    // A document: the fields of `std.config{ ... }`.
+    const config_source = "use std.config{  }\n";
+    const config_doc = try Document.init(testing.allocator, config_source, options);
+    defer config_doc.deinit();
+    try testing.expectEqualStrings("schema:  libraries:  ", try labels(a, try config_doc.completions(a, "use std.config{ ".len)));
+    try testing.expect(std.mem.indexOf(u8, try labels(a, try config_doc.completions(a, "use std.".len)), "config{ ") != null);
+
+    const math_source = "use std\nx: std.math.\n";
+    const math_doc = try Document.init(testing.allocator, math_source, options);
+    defer math_doc.deinit();
+    try testing.expect(std.mem.indexOf(u8, try labels(a, try math_doc.completions(a, math_source.len - 1)), "pow( ") != null);
 }
 
 test "documents being typed" {

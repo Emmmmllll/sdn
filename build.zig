@@ -13,6 +13,8 @@ pub fn build(b: *std.Build) void {
     });
     // Lets tests `@embedFile("test.sdn")` the showcase file.
     mod.addAnonymousImport("test.sdn", .{ .root_source_file = b.path("test.sdn") });
+    mod.addAnonymousImport("test_schema.sdn", .{ .root_source_file = b.path("test_schema.sdn") });
+    mod.addAnonymousImport("test_lib.sdn", .{ .root_source_file = b.path("test_lib.sdn") });
 
     // The language server is its own module, so programs that embed sdn
     // only pull in lsp_kit when they ask for it (`.lsp = true`).

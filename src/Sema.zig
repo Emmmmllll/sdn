@@ -587,34 +587,3 @@ test "every prefix of the showcase file analyzes without crashing" {
         _ = try analyze(arena.allocator(), &tree, .{ .libraries = &.{.{ .name = "std", .library = &lib }} });
     }
 }
-
-test "showcase file resolves with a host-extended std" {
-    const gpa = testing.allocator;
-
-    var environ: std.process.Environ.Map = .init(gpa);
-    defer environ.deinit();
-    var lib = try stdlib.createStdLibrary(gpa, .{ .environ = &environ });
-    defer lib.deinit(gpa);
-    // The host program adds its own members to std.
-    try lib.put(gpa, "screen", .{ .function = &stub_fn }, "");
-    try lib.getLibrary("os").?.put(gpa, "theme", .null, "");
-
-    var tree = try Ast.parse(gpa, @embedFile("test.sdn"));
-    defer tree.deinit(gpa);
-    var sema = try analyze(gpa, &tree, .{ .libraries = &.{.{ .name = "std", .library = &lib }} });
-    defer sema.deinit(gpa);
-
-    for (sema.errors) |err| {
-        const loc = tree.tokenLocation(err.token);
-        var buf: [256]u8 = undefined;
-        var w: Writer = .fixed(&buf);
-        try sema.renderError(err, &w);
-        std.debug.print("test.sdn:{d}:{d}: {s}\n", .{ loc.line + 1, loc.column + 1, w.buffered() });
-    }
-    try testing.expectEqual(@as(usize, 0), sema.errors.len);
-}
-
-const stub_fn: @import("Value.zig").Function = .{ .call = stub };
-fn stub(_: *@import("Value.zig").Context, _: []const @import("Value.zig").Value) @import("Value.zig").Error!@import("Value.zig").Value {
-    return .null;
-}

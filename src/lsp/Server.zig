@@ -22,7 +22,7 @@ io: std.Io,
 transport: *lsp.Transport,
 libraries: []const sdn.Library.Named,
 schema: ?*const sdn.Type,
-schema_loader: ?*const sdn.SchemaLoader,
+files: sdn.analysis.DiskFiles,
 /// Open documents by URI. Keys and documents are owned.
 documents: std.StringArrayHashMapUnmanaged(*ide.Document) = .empty,
 encoding: offsets.Encoding = .@"utf-16",
@@ -30,10 +30,8 @@ encoding: offsets.Encoding = .@"utf-16",
 pub const Options = struct {
     /// Libraries documents can `use`. Must outlive the server.
     libraries: []const sdn.Library.Named = &.{},
-    /// A schema for all documents; they can't choose their own then.
+    /// A schema for all documents. Their own schemas have no effect then.
     schema: ?*const sdn.Type = null,
-    /// Loads files for `use std.schema{ file: ... }`, relative to the document.
-    schema_loader: ?*const sdn.SchemaLoader = null,
 };
 
 /// Runs the server until the client sends `exit`.
@@ -44,7 +42,7 @@ pub fn run(gpa: Allocator, io: std.Io, transport: *lsp.Transport, options: Optio
         .transport = transport,
         .libraries = options.libraries,
         .schema = options.schema,
-        .schema_loader = options.schema_loader,
+        .files = .{ .io = io },
     };
     defer server.deinit();
     try lsp.basic_server.run(io, gpa, transport, &server, std.log.err);
@@ -142,13 +140,15 @@ pub fn @"textDocument/didClose"(server: *Server, arena: Allocator, params: lsp.P
 }
 
 fn setDocument(server: *Server, arena: Allocator, uri: []const u8, text: []const u8) !void {
-    // Relative schema paths are relative to the document's directory.
-    const base_dir: ?[]const u8 = if (std.mem.startsWith(u8, uri, "file://")) std.fs.path.dirname(uri["file://".len..]) else null;
+    // Paths in `std.config` are relative to the document's directory.
+    const base_dir = if (try filePath(arena, uri)) |path| std.fs.path.dirname(path) orelse "." else ".";
     const doc = try ide.Document.init(server.gpa, text, .{
         .libraries = server.libraries,
         .schema = server.schema,
-        .schema_loader = server.schema_loader,
+        .files = server.files.files(),
         .base_dir = base_dir,
+        .io = server.io,
+        .builtins_by_use = true,
     });
     errdefer doc.deinit();
     const entry = try server.documents.getOrPut(server.gpa, uri);
@@ -176,6 +176,25 @@ fn setDocument(server: *Server, arena: Allocator, uri: []const u8, text: []const
     try server.publishDiagnostics(arena, uri, diagnostics);
 }
 
+/// The path of a `file://` URI, percent-decoded.
+fn filePath(arena: Allocator, uri: []const u8) Allocator.Error!?[]const u8 {
+    if (!std.mem.startsWith(u8, uri, "file://")) return null;
+    const encoded = uri["file://".len..];
+    var path: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < encoded.len) : (i += 1) {
+        if (encoded[i] == '%' and i + 2 < encoded.len) {
+            if (std.fmt.parseInt(u8, encoded[i + 1 .. i + 3], 16)) |byte| {
+                try path.append(arena, byte);
+                i += 2;
+                continue;
+            } else |_| {}
+        }
+        try path.append(arena, encoded[i]);
+    }
+    return path.items;
+}
+
 fn publishDiagnostics(server: *Server, arena: Allocator, uri: []const u8, diagnostics: []const types.Diagnostic) !void {
     try server.transport.writeNotification(
         server.io,
@@ -201,7 +220,7 @@ fn offsetOf(server: *const Server, doc: *const ide.Document, position: types.Pos
 pub fn @"textDocument/formatting"(server: *Server, arena: Allocator, params: lsp.ParamsType("textDocument/formatting")) !?[]const types.TextEdit {
     const doc = server.documents.get(params.textDocument.uri) orelse return null;
     var report: sdn.render.Report = .{};
-    const formatted = sdn.render.format(arena, &doc.tree, &report) catch |err| switch (err) {
+    const formatted = sdn.render.format(arena, doc.tree, &report) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         // Nothing to do: the errors are already shown as diagnostics, and a
         // comment that can't be kept means we don't touch the file.
@@ -265,7 +284,9 @@ pub fn @"textDocument/completion"(server: *Server, arena: Allocator, params: lsp
             .unit => .Unit,
             .constant => .Constant,
             .keyword => .Keyword,
+            .enum_member => .EnumMember,
         },
+        .insertText = c.insert_text,
         .detail = if (c.detail.len != 0) c.detail else null,
         .documentation = if (c.documentation.len != 0) .{ .markup_content = .{ .kind = .markdown, .value = c.documentation } } else null,
     };

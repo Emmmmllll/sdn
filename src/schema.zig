@@ -63,12 +63,18 @@ const float: Type = .{ .kind = .float };
 const number: Type = .{ .kind = .number };
 const void_type: Type = .{ .kind = .void };
 
-const list_fn: value_types.Function = .{ .call = makeList };
-const optional_fn: value_types.Function = .{ .call = makeOptional };
+const list_fn: value_types.Function = .{ .call = makeList, .params = &.{&any}, .returns = &any };
+const optional_fn: value_types.Function = .{ .call = makeOptional, .params = &.{&any}, .returns = &any };
 const enum_fn: value_types.Function = .{ .call = makeEnum };
 const struct_fn: value_types.Function = .{ .call = makeStruct };
 const union_fn: value_types.Function = .{ .call = makeUnion };
-const quantity_fn: value_types.Function = .{ .call = makeQuantity };
+const quantity_fn: value_types.Function = .{ .call = makeQuantity, .params = &.{&quantity_options}, .returns = &any };
+const optional_any: Type = .{ .kind = .{ .optional = &any } };
+const optional_string: Type = .{ .kind = .{ .optional = &string } };
+const quantity_options: Type = .{ .kind = .{ .@"struct" = &.{
+    .{ .name = "unit", .type = &optional_any, .doc = "The unit values are converted into, e.g. `std.units.pt`." },
+    .{ .name = "dimension", .type = &optional_string, .doc = "What the quantity measures, e.g. `\"length\"`. Default: the unit's dimension." },
+} } };
 
 fn expectType(ctx: *Context, value: Value) Error!*const Type {
     const v = value.resolved();
@@ -212,15 +218,6 @@ pub fn fromDocument(arena: Allocator, value: Value, message: *[]const u8) (Alloc
     return result;
 }
 
-/// The schema chosen with `use std.schema{ ... }`, if any.
-pub fn fromDirectives(tree: *const Ast, result: Eval.Result) ?*const Type {
-    for (tree.rootItems()) |item| {
-        if (tree.nodes.items(.tag)[item] != .use_directive) continue;
-        if (result.declValue(item)) |v| if (v == .type) return v.type;
-    }
-    return null;
-}
-
 /// Parses, resolves and evaluates a schema file. On failure, `message` says
 /// why (with `name:line:column` for errors in the file).
 pub fn load(
@@ -244,7 +241,7 @@ pub fn load(
         sema.renderError(sema.errors[0], &w.writer) catch return error.OutOfMemory;
         return fail(arena, tree, name, sema.errors[0].token, w.written(), message);
     }
-    const result = try Eval.evaluate(arena, tree, sema, .{ .libraries = libraries, .schema_set = true });
+    const result = try Eval.evaluate(arena, tree, sema, .{ .libraries = libraries });
     if (result.errors.len != 0) return fail(arena, tree, name, result.errors[0].token, result.errors[0].message, message);
     return fromDocument(arena, result.value, message);
 }
@@ -254,29 +251,6 @@ fn fail(arena: Allocator, tree: *const Ast, name: []const u8, token: Ast.TokenIn
     message.* = try std.fmt.allocPrint(arena, "{s}:{d}:{d}: {s}", .{ name, loc.line + 1, loc.column + 1, text });
     return error.InvalidSchema;
 }
-
-/// Loads schema files from disk for `std.schema`, relative to the document.
-pub const FileLoader = struct {
-    io: std.Io,
-    /// Libraries for evaluating schema files (usually `std` and `types`).
-    libraries: []const Library.Named,
-
-    pub fn loader(self: *const FileLoader) value_types.SchemaLoader {
-        return .{ .context = @constCast(self), .load = loadFile };
-    }
-
-    fn loadFile(context: ?*anyopaque, ctx: *Context, path: []const u8) Error!*const Type {
-        const self: *const FileLoader = @ptrCast(@alignCast(context.?));
-        const full = if (ctx.base_dir) |dir| if (std.fs.path.isAbsolute(path)) path else try std.fs.path.join(ctx.arena, &.{ dir, path }) else path;
-        const source = std.Io.Dir.cwd().readFileAllocOptions(self.io, full, ctx.arena, .unlimited, .of(u8), 0) catch |err|
-            return ctx.fail("cannot read schema '{s}': {t}", .{ full, err });
-        var message: []const u8 = "";
-        return load(ctx.arena, source, full, self.libraries, &message) catch |err| switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.InvalidSchema => ctx.fail("{s}", .{message}),
-        };
-    }
-};
 
 // ---------------------------------------------------------------------------
 // Checking
@@ -593,64 +567,6 @@ test "units convert by their factor" {
     // Units without a factor can't be converted.
     const nofactor: Unit = .{ .name = "x", .dimension = "length" };
     try testing.expect(Unit.convert(1, &nofactor, q.unit) == null);
-}
-
-/// Serves schema files from memory, for tests.
-const MemoryLoader = struct {
-    files: []const struct { []const u8, [:0]const u8 },
-    libraries: []const Library.Named,
-
-    fn loader(self: *const MemoryLoader) value_types.SchemaLoader {
-        return .{ .context = @constCast(self), .load = loadFile };
-    }
-
-    fn loadFile(context: ?*anyopaque, ctx: *Context, path: []const u8) Error!*const Type {
-        const self: *const MemoryLoader = @ptrCast(@alignCast(context.?));
-        for (self.files) |file| {
-            if (!std.mem.eql(u8, file[0], path)) continue;
-            var message: []const u8 = "";
-            return load(ctx.arena, file[1], path, self.libraries, &message) catch |err| switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.InvalidSchema => ctx.fail("{s}", .{message}),
-            };
-        }
-        return ctx.fail("no file '{s}'", .{path});
-    }
-};
-
-test "a document can choose its schema" {
-    var env: TestEnv = undefined;
-    try env.init();
-    defer env.deinit();
-    const a = env.arena.allocator();
-    const memory: MemoryLoader = .{
-        .files = &.{.{ "app.schema.sdn", "use types\nname: types.string\nport: types.int{ default: 80 }" }},
-        .libraries = env.libraries,
-    };
-    const loader = memory.loader();
-
-    var tree = try Ast.parse(a, "use std.schema{ file: \"app.schema.sdn\" }\nname: \"x\"");
-    const sema = try Sema.analyze(a, &tree, .{ .libraries = env.libraries });
-    try testing.expectEqual(@as(usize, 0), sema.errors.len);
-    const result = try Eval.evaluate(a, &tree, &sema, .{ .libraries = env.libraries, .schema_loader = &loader });
-    try testing.expectEqual(@as(usize, 0), result.errors.len);
-    const s = fromDirectives(&tree, result).?;
-    var issues: std.ArrayList(Issue) = .empty;
-    const checked = try check(a, result.value, s, &issues);
-    try testing.expectEqual(@as(usize, 0), issues.items.len);
-    try testing.expectEqual(@as(i64, 80), checked.object[1].value.int);
-
-    // Without a loader, or when the program already set a schema.
-    for ([_]Eval.Options{
-        .{ .libraries = env.libraries },
-        .{ .libraries = env.libraries, .schema_loader = &loader, .schema_set = true },
-    }, [_][]const u8{
-        "std.schema needs a program that can load files",
-        "the program reading this document already sets a schema",
-    }) |options, expected| {
-        const failed = try Eval.evaluate(a, &tree, &sema, options);
-        try testing.expectEqualStrings(expected, failed.errors[0].message);
-    }
 }
 
 test "schema errors" {

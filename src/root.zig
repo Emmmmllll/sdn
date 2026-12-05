@@ -27,8 +27,9 @@ pub const stdlib = @import("stdlib.zig");
 pub const createStdLibrary = stdlib.createStdLibrary;
 pub const schema = @import("schema.zig");
 pub const Type = @import("Value.zig").Type;
-pub const SchemaLoader = @import("Value.zig").SchemaLoader;
 pub const createTypesLibrary = schema.createTypesLibrary;
+/// The steps every tool runs on a document, including `std.config`.
+pub const analysis = @import("analysis.zig");
 /// Library files written in SDN (`use lib`).
 pub const libfile = @import("libfile.zig");
 

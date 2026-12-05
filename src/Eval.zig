@@ -43,12 +43,6 @@ pub const Result = struct {
 
 pub const Options = struct {
     libraries: []const Library.Named = &.{},
-    /// The directory of the document, for relative paths (`std.schema`).
-    base_dir: ?[]const u8 = null,
-    /// Loads schema files for `use std.schema{ file: ... }`.
-    schema_loader: ?*const value_types.SchemaLoader = null,
-    /// The program sets the schema itself; `std.schema` is then an error.
-    schema_set: bool = false,
 };
 
 /// Evaluates the whole document. Values and messages are allocated in `arena`.
@@ -77,6 +71,29 @@ pub fn evaluate(arena: Allocator, tree: *const Ast, sema: *const Sema, options: 
         };
     }
     return .{ .value = value, .errors = e.errors.items, .slots = e.slots };
+}
+
+/// Evaluates only the root `use` directives (e.g. `use std.schema{ ... }`).
+/// Works on trees with syntax errors, so editors keep the schema while the
+/// user is typing.
+pub fn evaluateDirectives(arena: Allocator, tree: *const Ast, sema: *const Sema, options: Options) Allocator.Error!Result {
+    var e: Evaluator = .{
+        .arena = arena,
+        .tree = tree,
+        .sema = sema,
+        .libraries = options.libraries,
+        .options = options,
+        .slots = try arena.alloc(Slot, tree.nodes.len),
+    };
+    @memset(e.slots, .unvisited);
+    for (tree.rootItems()) |item| {
+        if (tree.nodes.items(.tag)[item] != .use_directive) continue;
+        _ = e.evalDecl(item) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => {},
+        };
+    }
+    return .{ .value = .null, .errors = e.errors.items, .slots = e.slots };
 }
 
 const EvalError = error{ EvalFailed, OutOfMemory };
@@ -355,12 +372,7 @@ const Evaluator = struct {
             call.* = .{ .name = callee.enum_literal, .args = args };
             return .{ .decl_call = call };
         }
-        var ctx: value_types.Context = .{
-            .arena = e.arena,
-            .base_dir = e.options.base_dir,
-            .schema_loader = e.options.schema_loader,
-            .schema_set = e.options.schema_set,
-        };
+        var ctx: value_types.Context = .{ .arena = e.arena };
         // Calling a type refines it: `types.int{ min: 1 }`.
         if (callee == .type) {
             return schema.refine(&ctx, callee.type, args) catch |err| switch (err) {
@@ -372,7 +384,7 @@ const Evaluator = struct {
         ctx.userdata = callee.function.userdata;
         // A function without declared parameters can't do anything with
         // values that are only known later.
-        if (callee.function.params == null) for (args) |arg| if (arg == .unknown) return unknown;
+        if (!callee.function.accepts_unknown) for (args) |arg| if (arg == .unknown) return unknown;
         return callee.function.call(&ctx, args) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.CallFailed => e.fail(token, "{s}", .{ctx.message orelse "call failed"}),
@@ -880,49 +892,4 @@ test "list documents" {
     try testEval("[ { use x: 1, y: x }, 2 ]",
         \\[{"y":1},2]
     );
-}
-
-test "showcase file evaluates with a host-extended std" {
-    const gpa = testing.allocator;
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-
-    var lib = try stdlib.createStdLibrary(gpa, .{});
-    defer lib.deinit(gpa);
-    try lib.put(gpa, "screen", .{ .function = &screen_fn }, "");
-    try lib.getLibrary("os").?.put(gpa, "theme", .null, "");
-    const libraries: []const Library.Named = &.{.{ .name = "std", .library = &lib }};
-
-    var tree = try Ast.parse(arena.allocator(), @embedFile("test.sdn"));
-    const sema = try Sema.analyze(arena.allocator(), &tree, .{ .libraries = libraries });
-    try testing.expectEqual(@as(usize, 0), sema.errors.len);
-    const result = try evaluate(arena.allocator(), &tree, &sema, .{ .libraries = libraries });
-    for (result.errors) |err| {
-        const loc = tree.tokenLocation(err.token);
-        std.debug.print("test.sdn:{d}:{d}: {s}\n", .{ loc.line + 1, loc.column + 1, err.message });
-    }
-    try testing.expectEqual(@as(usize, 0), result.errors.len);
-
-    const root = result.value;
-    const field = struct {
-        fn get(v: Value, name: []const u8) Value {
-            for (v.object) |f| if (std.mem.eql(u8, f.name, name)) return f.value;
-            unreachable;
-        }
-    }.get;
-    const meta = field(root, "meta");
-    const app = field(root, "app");
-    try testing.expectEqualStrings("showcase-3", field(meta, "fullName").string);
-    try testing.expectEqualStrings("hello, however showcase.a.reference only references meta.name", field(meta, "description").string);
-    try testing.expectEqualStrings("showcase-experimental", field(app, "name").string);
-    try testing.expectEqual(@as(i64, 69), field(app, "size").quantity.number.int);
-    try testing.expectEqualStrings("dark", field(app, "theme").string);
-    try testing.expectEqualStrings("showcase is released under the \"MIT License\"\nCopyright (c) 2026, costs $0", field(app, "license").string);
-    try testing.expectEqual(@as(usize, 4), field(root, "matrix").list.len);
-}
-
-const screen_fn: value_types.Function = .{ .call = screen };
-fn screen(ctx: *value_types.Context, args: []const Value) value_types.Error!Value {
-    try ctx.expectArgs(args, 1);
-    return args[0];
 }

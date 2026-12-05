@@ -1,4 +1,3 @@
-use lib
 use std
 use types
 use struct: types.struct
@@ -8,6 +7,7 @@ use string: types.string
 use bool: types.bool
 
 meta: struct{
+  /// Name of the Application
   name: string,
   version: string,
   fullName: string,

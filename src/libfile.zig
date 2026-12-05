@@ -48,7 +48,7 @@ pub const Lib = struct {
     pub fn library(self: *const Lib, gpa: Allocator) Allocator.Error!Library {
         var lib: Library = .{ .doc = "Declares the members of a library file." };
         errdefer lib.deinit(gpa);
-        try lib.addFunction(gpa, "function", .{ .call = makeFunction, .userdata = @constCast(self) },
+        try lib.addFunction(gpa, "function", .{ .call = makeFunction, .userdata = @constCast(self), .params = &.{&function_options}, .returns = &any_type },
             \\`function{ params: [T, ...], returns: T, doc: "...", run: ... }` declares a function.
             \\`run` is a function or `.shell("cmd", .arg(0), ...)`; without it, results are only known when the program runs.
         );
@@ -58,8 +58,34 @@ pub const Lib = struct {
     }
 };
 
-const unit_fn: Function = .{ .call = makeUnit };
-const namespace_fn: Function = .{ .call = makeNamespace };
+const unit_fn: Function = .{ .call = makeUnit, .params = &.{&unit_options}, .returns = &any_type };
+const namespace_fn: Function = .{ .call = makeNamespace, .params = &.{&namespace_options}, .returns = &any_type };
+
+// Signatures of the `lib` functions, for the language server.
+const any_type: Type = .{ .kind = .any };
+const optional_any: Type = .{ .kind = .{ .optional = &any_type } };
+const string_type: Type = .{ .kind = .string };
+const optional_string: Type = .{ .kind = .{ .optional = &string_type } };
+const float_type: Type = .{ .kind = .float };
+const optional_float: Type = .{ .kind = .{ .optional = &float_type } };
+const list_of_types: Type = .{ .kind = .{ .list = &any_type } };
+const optional_list: Type = .{ .kind = .{ .optional = &list_of_types } };
+
+const function_options: Type = .{ .kind = .{ .@"struct" = &.{
+    .{ .name = "params", .type = &optional_list, .doc = "The parameter types, e.g. `[types.string, types.int]`. Default: none." },
+    .{ .name = "returns", .type = &optional_any, .doc = "The result type. Default: any value." },
+    .{ .name = "doc", .type = &optional_string, .doc = "The documentation. Default: the field's `///` comments." },
+    .{ .name = "run", .type = &optional_any, .doc = "How the function runs: a function value or `.shell(\"cmd\", .arg(0), ...)`. Without it, results are only known when the program runs." },
+} } };
+const unit_options: Type = .{ .kind = .{ .@"struct" = &.{
+    .{ .name = "dimension", .type = &string_type, .doc = "What the unit measures, e.g. `\"length\"`. Units of the same dimension convert into each other." },
+    .{ .name = "factor", .type = &optional_float, .doc = "How many base units one of this unit is (for length: meters). Without it, the unit doesn't convert." },
+    .{ .name = "name", .type = &optional_string, .doc = "The unit's name. Default: the field name." },
+} } };
+const namespace_options: Type = .{ .kind = .{ .@"struct" = &.{
+    .{ .name = "value", .type = &optional_any, .doc = "The namespace's own value, used where the namespace is used as a value." },
+    .{ .name = "members", .type = &optional_any, .doc = "The members, like the fields of a library file." },
+} } };
 
 fn objectArg(ctx: *Context, args: []const Value) Error![]const Value.Field {
     try ctx.expectArgs(args, 1);
@@ -136,7 +162,7 @@ fn makeFunction(ctx: *Context, args: []const Value) Error!Value {
     const declared = try ctx.arena.create(Declared);
     declared.* = .{ .params = params, .returns = returns, .run = run, .io = lib.io };
     const function = try ctx.arena.create(Function);
-    function.* = .{ .call = callDeclared, .userdata = declared, .params = params, .returns = returns, .doc = doc };
+    function.* = .{ .call = callDeclared, .userdata = declared, .params = params, .returns = returns, .doc = doc, .accepts_unknown = true };
     return .{ .function = function };
 }
 
@@ -306,7 +332,7 @@ pub fn load(
         sema.renderError(sema.errors[0], &w.writer) catch return error.OutOfMemory;
         return fail(arena, tree, name, sema.errors[0].token, w.written(), message);
     }
-    const result = try Eval.evaluate(arena, tree, sema, .{ .libraries = libraries, .schema_set = true });
+    const result = try Eval.evaluate(arena, tree, sema, .{ .libraries = libraries });
     if (result.errors.len != 0) return fail(arena, tree, name, result.errors[0].token, result.errors[0].message, message);
     const root = result.value.resolved();
     if (root != .object) {

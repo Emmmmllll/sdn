@@ -146,27 +146,18 @@ pub const Function = struct {
     /// The result type, if declared.
     returns: ?*const Type = null,
     doc: []const u8 = "",
+    /// Gets called with values only known at run time (instead of the
+    /// evaluator giving up on the call). Set for functions from library files.
+    accepts_unknown: bool = false,
 };
 
 pub const Error = error{ OutOfMemory, CallFailed };
-
-/// Loads a schema file for `std.schema`, relative to `ctx.base_dir`.
-pub const SchemaLoader = struct {
-    context: ?*anyopaque = null,
-    load: *const fn (context: ?*anyopaque, ctx: *Context, path: []const u8) Error!*const Type,
-};
 
 /// What a native function gets from the engine.
 pub const Context = struct {
     /// Lives as long as the evaluation result. Allocate returned values here.
     arena: Allocator,
     userdata: ?*anyopaque = null,
-    /// The directory of the document being evaluated, for relative paths.
-    base_dir: ?[]const u8 = null,
-    /// Loads schema files for `std.schema`.
-    schema_loader: ?*const SchemaLoader = null,
-    /// The program reading the document already chose a schema.
-    schema_set: bool = false,
     /// Set by `fail`.
     message: ?[]const u8 = null,
 

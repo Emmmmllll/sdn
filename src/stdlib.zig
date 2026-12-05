@@ -8,6 +8,7 @@ const Library = @import("Library.zig");
 const value_types = @import("Value.zig");
 const Value = value_types.Value;
 const Unit = value_types.Unit;
+const Type = value_types.Type;
 const Context = value_types.Context;
 const Error = value_types.Error;
 
@@ -34,10 +35,7 @@ pub fn createStdLibrary(gpa: Allocator, config: Config) Allocator.Error!Library 
         try units.put(gpa, unit.name, .{ .unit = unit }, "A unit of length.");
     }
 
-    try lib.put(gpa, "schema", .{ .function = &schema_fn },
-        \\`use std.schema{ file: "schema.sdn" }` checks this document against a schema file.
-        \\Only allowed if the program reading the document doesn't set a schema itself.
-    );
+    try lib.put(gpa, "config", .{ .function = &config_fn }, config_fn.doc);
 
     const os = try lib.addLibrary(gpa, "os", "The operating system the program runs on.");
     try os.put(gpa, "current", .{ .enum_literal = @tagName(builtin.os.tag) }, "The current OS, e.g. `.linux` or `.windows`.");
@@ -45,6 +43,8 @@ pub fn createStdLibrary(gpa: Allocator, config: Config) Allocator.Error!Library 
         try os.addFunction(gpa, "env", .{
             .call = env,
             .userdata = @constCast(environ),
+            .params = &.{&string_type},
+            .returns = &optional_string,
         }, "`env(name)`: the environment variable `name`, or null.");
     }
 
@@ -61,24 +61,63 @@ const length_units = [_]Unit{
     .{ .name = "px", .dimension = "length", .factor = 0.0254 / 96.0 },
 };
 
-const schema_fn: value_types.Function = .{ .call = schemaFile };
-const pow_fn: value_types.Function = .{ .call = pow };
-const sqrt_fn: value_types.Function = .{ .call = sqrt };
-const abs_fn: value_types.Function = .{ .call = abs };
+/// `std.config`, which tools look for to find a document's configuration.
+pub const config_function = &config_fn;
+const config_fn: value_types.Function = .{
+    .call = checkConfig,
+    .params = &.{&config_type},
+    .returns = &any_type,
+    .doc =
+    \\`use std.config{ schema: .file("schema.sdn"), libraries: { name: .file("lib.sdn") } }`
+    \\configures how this document is read. Programs can override the schema and
+    \\libraries; the document's settings then have no effect.
+    ,
+};
+const any_type: Type = .{ .kind = .any };
+const optional_any: Type = .{ .kind = .{ .optional = &any_type } };
+const config_type: Type = .{ .kind = .{ .@"struct" = &.{
+    .{ .name = "schema", .type = &optional_any, .doc = "The schema the document is checked against: `.file(\"schema.sdn\")`, relative to the document." },
+    .{ .name = "libraries", .type = &optional_any, .doc = "Libraries the document can `use`: `{ name: .file(\"lib.sdn\") }`, relative to the document." },
+} } };
+const number_type: Type = .{ .kind = .number };
+const string_type: Type = .{ .kind = .string };
+const optional_string: Type = .{ .kind = .{ .optional = &string_type } };
+const pow_fn: value_types.Function = .{ .call = pow, .params = &.{ &number_type, &number_type }, .returns = &number_type };
+const sqrt_fn: value_types.Function = .{ .call = sqrt, .params = &.{&number_type}, .returns = &number_type };
+const abs_fn: value_types.Function = .{ .call = abs, .params = &.{&number_type}, .returns = &number_type };
 const min_fn: value_types.Function = .{ .call = min };
 const max_fn: value_types.Function = .{ .call = max };
 
-fn schemaFile(ctx: *Context, args: []const Value) Error!Value {
+/// Checks the shape of `std.config{ ... }` and returns it. Tools read the
+/// value and load what it names (see `analysis.zig`).
+fn checkConfig(ctx: *Context, args: []const Value) Error!Value {
     try ctx.expectArgs(args, 1);
-    const file = for (switch (args[0]) {
+    const fields = switch (args[0]) {
         .object => |fields| fields,
-        else => return ctx.fail("expected {{ file: \"...\" }}, found {s}", .{args[0].kindName()}),
-    }) |f| {
-        if (std.mem.eql(u8, f.name, "file")) break try ctx.string(f.value);
-    } else return ctx.fail("missing field 'file'", .{});
-    if (ctx.schema_set) return ctx.fail("the program reading this document already sets a schema", .{});
-    const loader = ctx.schema_loader orelse return ctx.fail("std.schema needs a program that can load files", .{});
-    return .{ .type = try loader.load(loader.context, ctx, file) };
+        else => return ctx.fail("expected an object, found {s}", .{args[0].kindName()}),
+    };
+    for (fields) |f| {
+        if (std.mem.eql(u8, f.name, "schema")) {
+            if (f.value != .type) _ = try fileOf(ctx, f.value, "schema");
+        } else if (std.mem.eql(u8, f.name, "libraries")) {
+            const libraries = switch (f.value) {
+                .object => |libraries| libraries,
+                else => return ctx.fail("'libraries' must be an object like {{ name: .file(\"lib.sdn\") }}, found {s}", .{f.value.kindName()}),
+            };
+            for (libraries) |library| _ = try fileOf(ctx, library.value, library.name);
+        } else return ctx.fail("unknown option '{s}', expected 'schema' or 'libraries'", .{f.name});
+    }
+    return args[0];
+}
+
+/// The path in `.file("path")`.
+pub fn fileOf(ctx: *Context, value: Value, what: []const u8) Error![]const u8 {
+    if (value == .decl_call and std.mem.eql(u8, value.decl_call.name, "file") and
+        value.decl_call.args.len == 1 and value.decl_call.args[0] == .string)
+    {
+        return value.decl_call.args[0].string;
+    }
+    return ctx.fail("'{s}' must be .file(\"path\"), found {s}", .{ what, value.kindName() });
 }
 
 fn pow(ctx: *Context, args: []const Value) Error!Value {
