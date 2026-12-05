@@ -1,6 +1,7 @@
 //! This is the doccomment describing the document.
 //! The document itself is either an object or a list.
 //! A list document is written as [ ... ] at the top level.
+use std.schema{ file: "test_schema.sdn" }
 
 // this is an object literal
 // it describes the "meta" field of the root object which itself is an object.
@@ -9,11 +10,11 @@
 // <fieldname>{ <object fields>... }
 // are equivalent. the latter is preferred.
 meta{
-
   // fields can be on the same line if separated by a comma.
   // this should generally be avoided and ONLY exists for
   // files that need to be compressed (e.g. when sending over the network)
-  name: "showcase", version: "3",
+  name: "showcase",
+  version: "3",
 
   /// this field references the other two fields to construct a formatted
   /// joint string of the name and the version.
@@ -33,8 +34,6 @@ this{
   is{ a{ symbol{ reference: "hello" } } },
 }
 
-
-
 // the use keyword imports a module as a private field. meaning, it will not show up in the root object from the callers view.
 use std
 // use can also be used for custom private fields or shortcuts:
@@ -44,15 +43,25 @@ use math: std.math
 use cm: std.units.cm
 use pt: std.units.pt
 
-
 use util{
   default_size: 69pt,
   is_experimental: true,
+
+  use lib,
+  use types,
+  screen: lib.function{
+    params: [ types.struct{ name: types.string } ],
+    returns: types.string,
+    // run: .shell("echo", "Hi, ", .arg(0)),
+  },
 }
 
 app{
   // a use inside an object is only visible inside app and its children
-  use os: std.os
+  use os{
+    current: .linux,
+    theme: "ambient",
+  },
 
   // the if keyword only works when each branch represents a value
   name: if (util.is_experimental) "$meta.name-experimental" else meta.name,
@@ -87,10 +96,7 @@ app{
   ,
 }
 
-
-data{
-
-}
+data{}
 
 // matrix is a list of lists (2d list).
 // list items are always separated by commas.
@@ -105,7 +111,4 @@ matrix: [
 // is the shorthand form of an function call with an single object parameter:
 // e.g.
 // std.screen({ <fields> })
-screen: std.screen{
-
-
-}
+screen: util.screen{ name: "Test" }

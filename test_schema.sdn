@@ -1,0 +1,37 @@
+use lib
+use std
+use types
+use struct: types.struct
+use list: types.list
+use int: types.int
+use string: types.string
+use bool: types.bool
+
+meta: struct{
+  name: string,
+  version: string,
+  fullName: string,
+  description: string,
+  price: string,
+}
+
+this: types.any
+
+app: struct{
+  name: string,
+  size: types.quantity{ unit: std.units.pt },
+  supported: bool,
+  theme: string,
+  fancy: bool,
+  license: string,
+  pattern: string,
+  os: types.any,
+}
+
+
+data: types.any
+
+
+matrix: list(list(types.int{ min: 0 }))
+
+screen: string
