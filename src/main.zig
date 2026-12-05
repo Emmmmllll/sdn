@@ -3,14 +3,48 @@ const Io = std.Io;
 const sdn = @import("sdn");
 
 const usage =
-    \\Usage: sdn <command> [args]
+    \\Usage: sdn <command> [options] <file>
     \\
     \\Commands:
-    \\  check <file>    Report syntax errors
-    \\  ast <file>      Print the syntax tree
-    \\  tokens <file>   Print the tokens of a file
+    \\  check <file>      Report syntax, name and evaluation errors
+    \\  convert <file>    Convert between SDN, JSON and ZON
+    \\  ast <file>        Print the syntax tree
+    \\  tokens <file>     Print the tokens of a file
+    \\
+    \\Convert options:
+    \\  --from sdn|json|zon   Input format (default: from the file extension)
+    \\  --to sdn|json|zon     Output format (default: json for SDN, sdn otherwise)
+    \\  -o <file>             Write to a file instead of stdout
+    \\
+    \\Library options (check, convert):
+    \\  --set <path>=<value>    Set a library member to an SDN value,
+    \\                          e.g. --set std.os.theme='"dark"'
+    \\  --cmd <path>=<command>  Make a library member a function that runs a
+    \\                          shell command with the call's arguments and
+    \\                          returns its output, e.g. --cmd tools.git=git
+    \\  --no-std                Don't provide the std library
     \\
 ;
+
+const Command = enum { tokens, ast, check, convert };
+const Format = sdn.convert.Format;
+
+const Options = struct {
+    command: Command,
+    path: []const u8 = "",
+    from: ?Format = null,
+    to: ?Format = null,
+    output: ?[]const u8 = null,
+    no_std: bool = false,
+    /// `--set` and `--cmd`, in order.
+    overrides: std.ArrayList(Override) = .empty,
+
+    const Override = struct {
+        kind: enum { value, command },
+        path: []const u8,
+        text: []const u8,
+    };
+};
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -26,47 +60,213 @@ pub fn main(init: std.process.Init) !void {
         try out.writeAll(usage);
         return;
     }
+    const options = try parseArgs(arena, args);
 
-    const command = args[1];
-    const Command = enum { tokens, ast, check };
-    const cmd = std.meta.stringToEnum(Command, command) orelse
-        fatal("unknown command '{s}'\n{s}", .{ command, usage });
-    if (args.len != 3) fatal("usage: sdn {s} <file>", .{command});
+    const source = Io.Dir.cwd().readFileAllocOptions(io, options.path, arena, .unlimited, .of(u8), 0) catch |err|
+        fatal("cannot read '{s}': {t}", .{ options.path, err });
 
-    const path = args[2];
-    const source = Io.Dir.cwd().readFileAllocOptions(io, path, arena, .unlimited, .of(u8), 0) catch |err|
-        fatal("cannot read '{s}': {t}", .{ path, err });
+    var stderr_buffer: [4096]u8 = undefined;
+    var stderr_writer: Io.File.Writer = .init(.stderr(), io, &stderr_buffer);
+    const err_out = &stderr_writer.interface;
+    defer err_out.flush() catch {};
 
-    switch (cmd) {
+    switch (options.command) {
         .tokens => try dumpTokens(out, source),
-        .ast, .check => {
+        .ast => {
             var tree = try sdn.Ast.parse(arena, source);
-            if (cmd == .ast) try tree.dump(out);
-            try out.flush();
-            if (tree.errors.len != 0) {
-                try printErrors(io, tree, path);
-                std.process.exit(1);
-            }
+            try tree.dump(out);
+            var diagnostics: Diagnostics = .{ .w = err_out, .tree = &tree, .path = options.path };
+            for (tree.errors) |err| try diagnostics.report(err, sdn.Ast.renderError, tree);
+            if (diagnostics.count != 0) exit(out, err_out);
         },
+        .check => {
+            const libraries = try buildLibraries(arena, io, init.environ_map, options);
+            _ = try evaluateSdn(arena, err_out, options.path, source, libraries) orelse exit(out, err_out);
+        },
+        .convert => try convertFile(arena, io, init.environ_map, options, source, out, err_out),
     }
 }
 
-fn printErrors(io: Io, tree: sdn.Ast, path: []const u8) !void {
-    var buffer: [4096]u8 = undefined;
-    var stderr_writer: Io.File.Writer = .init(.stderr(), io, &buffer);
-    const w = &stderr_writer.interface;
-    for (tree.errors) |err| {
-        const loc = tree.tokenLocation(err.token);
-        try w.print("{s}:{d}:{d}: error: ", .{ path, loc.line + 1, loc.column + 1 });
-        try tree.renderError(err, w);
-        try w.writeByte('\n');
-        // Show the line with a caret under the error.
-        try w.print("{s}\n", .{tree.source[loc.line_start..loc.line_end]});
-        try w.splatByteAll(' ', loc.column);
-        try w.writeAll("^\n");
+fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Options {
+    var options: Options = .{
+        .command = std.meta.stringToEnum(Command, args[1]) orelse
+            fatal("unknown command '{s}'\n{s}", .{ args[1], usage }),
+    };
+    var i: usize = 2;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        const takes_value = std.mem.eql(u8, arg, "--from") or std.mem.eql(u8, arg, "--to") or
+            std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--set") or std.mem.eql(u8, arg, "--cmd");
+        if (takes_value) {
+            i += 1;
+            if (i == args.len) fatal("'{s}' needs a value", .{arg});
+            const value = args[i];
+            if (std.mem.eql(u8, arg, "--from") or std.mem.eql(u8, arg, "--to")) {
+                const format = std.meta.stringToEnum(Format, value) orelse
+                    fatal("unknown format '{s}', expected sdn, json or zon", .{value});
+                if (arg[2] == 'f') options.from = format else options.to = format;
+            } else if (std.mem.eql(u8, arg, "-o")) {
+                options.output = value;
+            } else {
+                const eq = std.mem.indexOfScalar(u8, value, '=') orelse
+                    fatal("'{s}' expects <path>=<value>, found '{s}'", .{ arg, value });
+                try options.overrides.append(arena, .{
+                    .kind = if (std.mem.eql(u8, arg, "--set")) .value else .command,
+                    .path = value[0..eq],
+                    .text = value[eq + 1 ..],
+                });
+            }
+        } else if (std.mem.eql(u8, arg, "--no-std")) {
+            options.no_std = true;
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            fatal("unknown option '{s}'\n{s}", .{ arg, usage });
+        } else {
+            if (options.path.len != 0) fatal("only one file can be given", .{});
+            options.path = arg;
+        }
     }
-    try w.flush();
+    if (options.path.len == 0) fatal("usage: sdn {t} [options] <file>", .{options.command});
+    return options;
 }
+
+fn buildLibraries(
+    arena: std.mem.Allocator,
+    io: Io,
+    environ: *const std.process.Environ.Map,
+    options: Options,
+) ![]const sdn.Library.Named {
+    var libs: sdn.overrides.Libraries = .{};
+    if (!options.no_std) {
+        const std_lib = try libs.add(arena, "std", "");
+        std_lib.* = try sdn.createStdLibrary(arena, .{ .environ = environ });
+    }
+    for (options.overrides.items) |override| {
+        const result = switch (override.kind) {
+            .value => blk: {
+                const value = sdn.overrides.parseValue(arena, override.text) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.InvalidValue => fatal("--set {s}: '{s}' is not a valid SDN value (strings need quotes)", .{ override.path, override.text }),
+                };
+                break :blk libs.setValue(arena, override.path, value);
+            },
+            .command => blk: {
+                const command = try arena.create(sdn.overrides.Command);
+                command.* = .{ .command = override.text, .io = io };
+                break :blk libs.setCommand(arena, override.path, command);
+            },
+        };
+        result catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidPath => fatal("invalid library path '{s}', expected <library>.<name>", .{override.path}),
+        };
+    }
+    return libs.named(arena);
+}
+
+/// Parses, resolves and evaluates an SDN file. Prints all errors and
+/// returns null if there were any.
+fn evaluateSdn(
+    arena: std.mem.Allocator,
+    err_out: *Io.Writer,
+    path: []const u8,
+    source: [:0]const u8,
+    libraries: []const sdn.Library.Named,
+) !?sdn.Value {
+    const tree = try arena.create(sdn.Ast);
+    tree.* = try sdn.Ast.parse(arena, source);
+    var diagnostics: Diagnostics = .{ .w = err_out, .tree = tree, .path = path };
+
+    for (tree.errors) |err| try diagnostics.report(err, sdn.Ast.renderError, tree.*);
+    if (diagnostics.count != 0) return null;
+
+    const sema = try arena.create(sdn.Sema);
+    sema.* = try sdn.Sema.analyze(arena, tree, .{ .libraries = libraries });
+    for (sema.errors) |err| try diagnostics.report(err, sdn.Sema.renderError, sema.*);
+    if (diagnostics.count != 0) return null;
+
+    const result = try sdn.Eval.evaluate(arena, tree, sema, .{ .libraries = libraries });
+    for (result.errors) |err| try diagnostics.report(err, renderMessage, {});
+    if (diagnostics.count != 0) return null;
+    return result.value;
+}
+
+fn renderMessage(_: void, err: sdn.Eval.Error, w: *Io.Writer) Io.Writer.Error!void {
+    try w.writeAll(err.message);
+}
+
+fn convertFile(
+    arena: std.mem.Allocator,
+    io: Io,
+    environ: *const std.process.Environ.Map,
+    options: Options,
+    source: [:0]const u8,
+    out: *Io.Writer,
+    err_out: *Io.Writer,
+) !void {
+    const from = options.from orelse formatOf(options.path) orelse
+        fatal("cannot tell the format of '{s}', use --from", .{options.path});
+    const to = options.to orelse if (from == .sdn) Format.json else Format.sdn;
+
+    var report: sdn.convert.Report = .{ .arena = arena };
+    const value = switch (from) {
+        .sdn => try evaluateSdn(arena, err_out, options.path, source, try buildLibraries(arena, io, environ, options)) orelse
+            exit(out, err_out),
+        .json => sdn.convert.parseJson(source, &report),
+        .zon => sdn.convert.parseZon(source, &report),
+    } catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.SyntaxError, error.Unsupported => fatal("{s}: {s}", .{ options.path, report.message }),
+    };
+
+    var result: Io.Writer.Allocating = .init(arena);
+    sdn.convert.write(to, value, &result.writer, &report) catch |err| switch (err) {
+        error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
+        error.Unsupported => fatal("cannot convert to {t}: {s}", .{ to, report.message }),
+    };
+    for (report.skipped.items) |skipped| {
+        try err_out.print("info: left out '{s}': {s}\n", .{ skipped.path, skipped.reason });
+    }
+
+    if (options.output) |output| {
+        Io.Dir.cwd().writeFile(io, .{ .sub_path = output, .data = result.written() }) catch |err|
+            fatal("cannot write '{s}': {t}", .{ output, err });
+    } else {
+        try out.writeAll(result.written());
+    }
+}
+
+fn formatOf(path: []const u8) ?Format {
+    const ext = std.fs.path.extension(path);
+    if (ext.len < 2) return null;
+    return std.meta.stringToEnum(Format, ext[1..]);
+}
+
+/// Flushes both outputs and exits with status 1.
+fn exit(out: *Io.Writer, err_out: *Io.Writer) noreturn {
+    out.flush() catch {};
+    err_out.flush() catch {};
+    std.process.exit(1);
+}
+
+/// Prints errors as `file:line:col: error: message` with the source line.
+const Diagnostics = struct {
+    w: *Io.Writer,
+    tree: *const sdn.Ast,
+    path: []const u8,
+    count: usize = 0,
+
+    fn report(d: *Diagnostics, err: anytype, render: anytype, context: anytype) !void {
+        d.count += 1;
+        const loc = d.tree.tokenLocation(err.token);
+        try d.w.print("{s}:{d}:{d}: error: ", .{ d.path, loc.line + 1, loc.column + 1 });
+        try render(context, err, d.w);
+        try d.w.writeByte('\n');
+        // Show the line with a caret under the error.
+        try d.w.print("{s}\n", .{d.tree.source[loc.line_start..loc.line_end]});
+        try d.w.splatByteAll(' ', loc.column);
+        try d.w.writeAll("^\n");
+    }
+};
 
 fn dumpTokens(out: *Io.Writer, source: [:0]const u8) !void {
     var tokenizer: sdn.Tokenizer = .init(source);

@@ -20,7 +20,7 @@ meta{
   /// references always start at the root.
   fullName: "$meta.name-$meta.version",
 
-  description: "$this.is.a.symbol.reference, however $this.is#.a.reference which only references this.is",
+  description: "$this.is.a.symbol.reference, however $meta.name#.a.reference only references meta.name",
 
   // a literal dollar sign has to be escaped
   price: "\$value",
@@ -58,7 +58,7 @@ app{
   name: if (util.is_experimental) "$meta.name-experimental" else meta.name,
 
   // this is a function call
-  size: math.pow(2, util.default_size),
+  size: math.max(12pt, util.default_size),
 
   supported: switch (os.current) {
     .linux, .windows => true,

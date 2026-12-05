@@ -152,7 +152,7 @@ pub const Node = struct {
         /// Consecutive `\\` lines. `lhs` is a `SubRange` of `multiline_string_line`.
         multiline_string,
         /// One `\\` line. main_token is `\\`, `lhs` is a `Container` of string
-        /// parts whose `close` is the last token of the line.
+        /// parts whose `close` is the line's `multiline_string_end` token.
         multiline_string_line,
         /// Consecutive `#\\` lines. `lhs` is the first, `rhs` the last line token.
         raw_string,
@@ -236,6 +236,13 @@ pub fn tokenSlice(tree: Ast, token: TokenIndex) []const u8 {
     return tree.source[tree.tokens.items(.start)[token]..tree.tokens.items(.end)[token]];
 }
 
+/// The name of an identifier token: `abc` for `abc`, `a b` for `@"a b"`.
+pub fn identifierName(tree: Ast, token: TokenIndex) []const u8 {
+    const slice = tree.tokenSlice(token);
+    if (slice.len >= 3 and slice[0] == '@') return slice[2 .. slice.len - 1];
+    return slice;
+}
+
 pub fn extraData(tree: Ast, index: usize, comptime T: type) T {
     var result: T = undefined;
     inline for (@typeInfo(T).@"struct".field_names, 0..) |name, i| {
@@ -271,6 +278,82 @@ pub fn firstDocComment(tree: Ast, node: Node.Index) ?TokenIndex {
         result = token;
     }
     return result;
+}
+
+/// Iterates over the direct child nodes of a node.
+pub const ChildIterator = struct {
+    head: [3]Node.Index = undefined,
+    head_len: u8 = 0,
+    head_index: u8 = 0,
+    tail: []const Node.Index = &.{},
+    tail_index: usize = 0,
+
+    pub fn next(it: *ChildIterator) ?Node.Index {
+        if (it.head_index < it.head_len) {
+            defer it.head_index += 1;
+            return it.head[it.head_index];
+        }
+        if (it.tail_index < it.tail.len) {
+            defer it.tail_index += 1;
+            return it.tail[it.tail_index];
+        }
+        return null;
+    }
+
+    fn push(it: *ChildIterator, node: Node.Index) void {
+        it.head[it.head_len] = node;
+        it.head_len += 1;
+    }
+};
+
+pub fn children(tree: Ast, node: Node.Index) ChildIterator {
+    const data = tree.nodes.items(.data)[node];
+    var it: ChildIterator = .{};
+    switch (tree.nodes.items(.tag)[node]) {
+        .root => it.tail = tree.extraRange(data.lhs, data.rhs),
+        .root_list, .use => if (data.lhs != 0) it.push(data.lhs),
+        .field, .string_ref, .grouped_expression, .bool_not, .negation, .use_expr, .field_access => it.push(data.lhs),
+        .object, .list, .string, .multiline_string_line => it.tail = tree.containerItems(node),
+        .multiline_string => {
+            const lines = tree.extraData(data.lhs, Node.SubRange);
+            it.tail = tree.extraRange(lines.start, lines.end);
+        },
+        .binary, .call_object, .index => {
+            it.push(data.lhs);
+            it.push(data.rhs);
+        },
+        .call => {
+            const call = tree.extraData(data.rhs, Node.Call);
+            it.push(data.lhs);
+            it.tail = tree.extraRange(call.args_start, call.args_end);
+        },
+        .if_expr => {
+            const if_data = tree.extraData(data.rhs, Node.If);
+            it.push(data.lhs);
+            it.push(if_data.then_expr);
+            it.push(if_data.else_expr);
+        },
+        .switch_expr => {
+            const sw = tree.extraData(data.rhs, Node.Switch);
+            it.push(data.lhs);
+            it.tail = tree.extraRange(sw.prongs_start, sw.prongs_end);
+        },
+        .switch_prong => {
+            const cases = tree.extraData(data.lhs, Node.SubRange);
+            it.tail = tree.extraRange(cases.start, cases.end);
+            it.push(data.rhs);
+        },
+        .number_literal,
+        .unit_literal,
+        .raw_string,
+        .string_text,
+        .identifier,
+        .enum_literal,
+        .bool_literal,
+        .null_literal,
+        => {},
+    }
+    return it;
 }
 
 pub fn firstToken(tree: Ast, node: Node.Index) TokenIndex {

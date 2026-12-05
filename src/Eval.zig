@@ -1,0 +1,831 @@
+//! Evaluates a resolved document into a `Value` tree.
+//!
+//! Evaluation is lazy: a field or `use` binding is evaluated when it is
+//! first needed and the result is kept, so fields can reference fields that
+//! come later. A binding that needs itself is reported as a cycle.
+//!
+//! Requires a `Sema` result without errors.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Ast = @import("Ast.zig");
+const Node = Ast.Node;
+const TokenIndex = Ast.TokenIndex;
+const Token = @import("Tokenizer.zig").Token;
+const Sema = @import("Sema.zig");
+const Library = @import("Library.zig");
+const value_types = @import("Value.zig");
+const Value = value_types.Value;
+
+pub const Error = struct {
+    token: TokenIndex,
+    message: []const u8,
+};
+
+pub const Result = struct {
+    /// The document: an object for an object document, a list for a list
+    /// document. Only meaningful when `errors` is empty.
+    value: Value,
+    errors: []const Error,
+};
+
+pub const Options = struct {
+    libraries: []const Library.Named = &.{},
+};
+
+/// Evaluates the whole document. Values and messages are allocated in `arena`.
+pub fn evaluate(arena: Allocator, tree: *const Ast, sema: *const Sema, options: Options) Allocator.Error!Result {
+    std.debug.assert(sema.errors.len == 0);
+    var e: Evaluator = .{
+        .arena = arena,
+        .tree = tree,
+        .sema = sema,
+        .libraries = options.libraries,
+        .slots = try arena.alloc(Slot, tree.nodes.len),
+    };
+    @memset(e.slots, .unvisited);
+
+    const value = e.evalRoot() catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EvalFailed => Value.null,
+    };
+    // Unused `use` bindings are evaluated too, so their errors show up.
+    for (tree.nodes.items(.tag), 0..) |tag, i| {
+        if (tag != .use) continue;
+        _ = e.evalDecl(@intCast(i)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.EvalFailed => {},
+        };
+    }
+    return .{ .value = value, .errors = e.errors.items };
+}
+
+const EvalError = error{ EvalFailed, OutOfMemory };
+
+const Slot = union(enum) {
+    unvisited,
+    in_progress,
+    done: Value,
+    failed,
+};
+
+const Evaluator = struct {
+    arena: Allocator,
+    tree: *const Ast,
+    sema: *const Sema,
+    libraries: []const Library.Named,
+    /// Memoized values of `field` and `use` nodes.
+    slots: []Slot,
+    errors: std.ArrayList(Error) = .empty,
+
+    fn fail(e: *Evaluator, token: TokenIndex, comptime fmt: []const u8, args: anytype) EvalError {
+        try e.errors.append(e.arena, .{ .token = token, .message = try std.fmt.allocPrint(e.arena, fmt, args) });
+        return error.EvalFailed;
+    }
+
+    fn tag(e: *const Evaluator, node: Node.Index) Node.Tag {
+        return e.tree.nodes.items(.tag)[node];
+    }
+
+    fn mainToken(e: *const Evaluator, node: Node.Index) TokenIndex {
+        return e.tree.nodes.items(.main_token)[node];
+    }
+
+    fn data(e: *const Evaluator, node: Node.Index) Node.Data {
+        return e.tree.nodes.items(.data)[node];
+    }
+
+    fn slice(e: *const Evaluator, token: TokenIndex) []const u8 {
+        return e.tree.tokenSlice(token);
+    }
+
+    fn nameOf(e: *const Evaluator, token: TokenIndex) []const u8 {
+        return e.tree.identifierName(token);
+    }
+
+    // -- Declarations ---------------------------------------------------------
+
+    fn evalRoot(e: *Evaluator) EvalError!Value {
+        if (e.tag(0) == .root_list) return e.evalExpr(e.data(0).lhs);
+        return e.evalObjectItems(e.tree.rootItems());
+    }
+
+    /// The value of a `field` or `use` node.
+    fn evalDecl(e: *Evaluator, decl: Node.Index) EvalError!Value {
+        const is_use = e.tag(decl) == .use;
+        const name_token = if (is_use) e.mainToken(decl) + 1 else e.mainToken(decl);
+        switch (e.slots[decl]) {
+            .done => |value| return value,
+            .failed => return error.EvalFailed,
+            .in_progress => return e.fail(name_token, "'{s}' depends on itself", .{e.slice(name_token)}),
+            .unvisited => {},
+        }
+        e.slots[decl] = .in_progress;
+        const value_node = e.data(decl).lhs;
+        const result = if (value_node != 0) e.evalExpr(value_node) else e.importLibrary(name_token);
+        const value = result catch |err| {
+            e.slots[decl] = .failed;
+            return err;
+        };
+        e.slots[decl] = .{ .done = value };
+        return value;
+    }
+
+    fn importLibrary(e: *Evaluator, name_token: TokenIndex) EvalError!Value {
+        const name = e.nameOf(name_token);
+        for (e.libraries) |lib| {
+            if (std.mem.eql(u8, lib.name, name)) return .{ .library = lib.library };
+        }
+        return e.fail(name_token, "unknown library '{s}'", .{name});
+    }
+
+    /// The public fields of an object. Keeps going after a failed field so
+    /// all errors are reported.
+    fn evalObjectItems(e: *Evaluator, items: []const Node.Index) EvalError!Value {
+        var fields: std.ArrayList(Value.Field) = .empty;
+        var failed = false;
+        for (items) |item| {
+            if (e.tag(item) == .use) continue;
+            const value = e.evalDecl(item) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.EvalFailed => {
+                    failed = true;
+                    continue;
+                },
+            };
+            try fields.append(e.arena, .{ .name = e.nameOf(e.mainToken(item)), .value = value });
+        }
+        if (failed) return error.EvalFailed;
+        return .{ .object = fields.items };
+    }
+
+    fn evalTarget(e: *Evaluator, target: Sema.Target, node: Node.Index) EvalError!Value {
+        return switch (target) {
+            .field, .use => |decl| e.evalDecl(decl),
+            .member => |m| m.value,
+            .library => |lib| .{ .library = lib },
+            .none => e.fail(e.mainToken(node), "unknown name '{s}'", .{e.slice(e.mainToken(node))}),
+        };
+    }
+
+    // -- Expressions ----------------------------------------------------------
+
+    /// Like `evalExpr`, but a library with its own value becomes that value.
+    /// Used wherever a plain value is needed (operators, calls, strings).
+    fn evalValue(e: *Evaluator, node: Node.Index) EvalError!Value {
+        return (try e.evalExpr(node)).resolved();
+    }
+
+    fn evalExpr(e: *Evaluator, node: Node.Index) EvalError!Value {
+        const main_token = e.mainToken(node);
+        const d = e.data(node);
+        switch (e.tag(node)) {
+            .root, .root_list, .field, .use, .switch_prong, .multiline_string_line, .string_text, .string_ref => unreachable,
+
+            .number_literal => return switch (try e.parseNumber(main_token)) {
+                .int => |i| .{ .int = i },
+                .float => |f| .{ .float = f },
+            },
+            .unit_literal => {
+                const number = try e.parseNumber(main_token);
+                const unit_token = main_token + 1;
+                const unit = try e.evalTarget(e.sema.targets[node], node);
+                if (unit != .unit) return e.fail(unit_token, "'{s}' is {s}, not a unit", .{ e.slice(unit_token), unit.kindName() });
+                return .{ .quantity = .{ .number = number, .unit = unit.unit } };
+            },
+            .string => return e.evalString(&.{node}),
+            .multiline_string => {
+                const lines = e.tree.extraData(d.lhs, Node.SubRange);
+                return e.evalString(e.tree.extraRange(lines.start, lines.end));
+            },
+            .raw_string => {
+                var text: std.ArrayList(u8) = .empty;
+                var token = d.lhs;
+                while (token <= d.rhs) : (token += 1) {
+                    if (token != d.lhs) try text.append(e.arena, '\n');
+                    try text.appendSlice(e.arena, e.slice(token)["#\\\\".len..]);
+                }
+                return .{ .string = text.items };
+            },
+            .bool_literal => return .{ .bool = e.tree.tokenTag(main_token) == .keyword_true },
+            .null_literal => return .null,
+            .enum_literal => return .{ .enum_literal = e.nameOf(main_token + 1) },
+            .identifier => return e.evalTarget(e.sema.targets[node], node),
+            .field_access => {
+                // Statically resolved paths go straight to their target.
+                const target = e.sema.targets[node];
+                if (target != .none) return e.evalTarget(target, node);
+                return e.member(try e.evalExpr(d.lhs), d.rhs);
+            },
+            .use_expr, .grouped_expression => return e.evalExpr(d.lhs),
+            .object => return e.evalObjectItems(e.tree.containerItems(node)),
+            .list => {
+                const elements = e.tree.containerItems(node);
+                const values = try e.arena.alloc(Value, elements.len);
+                var failed = false;
+                for (elements, values) |element, *value| {
+                    value.* = e.evalExpr(element) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.EvalFailed => blk: {
+                            failed = true;
+                            break :blk .null;
+                        },
+                    };
+                }
+                if (failed) return error.EvalFailed;
+                return .{ .list = values };
+            },
+            .bool_not => {
+                const operand = try e.evalValue(d.lhs);
+                if (operand != .bool) return e.fail(main_token, "'!' needs a bool, found {s}", .{operand.kindName()});
+                return .{ .bool = !operand.bool };
+            },
+            .negation => return e.negate(try e.evalValue(d.lhs), main_token),
+            .binary => return e.evalBinary(node),
+            .call => {
+                const call = e.tree.extraData(d.rhs, Node.Call);
+                const arg_nodes = e.tree.extraRange(call.args_start, call.args_end);
+                const args = try e.arena.alloc(Value, arg_nodes.len);
+                for (arg_nodes, args) |arg, *value| value.* = try e.evalValue(arg);
+                return e.callFunction(node, try e.evalValue(d.lhs), args);
+            },
+            .call_object => {
+                const callee = try e.evalValue(d.lhs);
+                const args = try e.arena.alloc(Value, 1);
+                args[0] = try e.evalValue(d.rhs);
+                return e.callFunction(node, callee, args);
+            },
+            .index => {
+                const base = try e.evalValue(d.lhs);
+                const index = try e.evalValue(d.rhs);
+                if (base != .list) return e.fail(main_token, "cannot index {s}", .{base.kindName()});
+                if (index != .int) return e.fail(main_token, "index must be an integer, found {s}", .{index.kindName()});
+                if (index.int < 0 or index.int >= base.list.len) {
+                    return e.fail(main_token, "index {d} is out of bounds for a list of length {d}", .{ index.int, base.list.len });
+                }
+                return base.list[@intCast(index.int)];
+            },
+            .if_expr => {
+                const branches = e.tree.extraData(d.rhs, Node.If);
+                const cond = try e.evalValue(d.lhs);
+                if (cond != .bool) return e.fail(main_token, "'if' needs a bool, found {s}", .{cond.kindName()});
+                return e.evalExpr(if (cond.bool) branches.then_expr else branches.else_expr);
+            },
+            .switch_expr => {
+                const sw = e.tree.extraData(d.rhs, Node.Switch);
+                const subject = try e.evalValue(d.lhs);
+                var else_value: ?Node.Index = null;
+                for (e.tree.extraRange(sw.prongs_start, sw.prongs_end)) |prong| {
+                    const prong_data = e.data(prong);
+                    const cases = e.tree.extraData(prong_data.lhs, Node.SubRange);
+                    if (cases.start == cases.end) {
+                        else_value = prong_data.rhs;
+                        continue;
+                    }
+                    for (e.tree.extraRange(cases.start, cases.end)) |case| {
+                        if (eql(subject, try e.evalValue(case))) return e.evalExpr(prong_data.rhs);
+                    }
+                }
+                if (else_value) |value| return e.evalExpr(value);
+                return e.fail(main_token, "no switch prong matches", .{});
+            },
+        }
+    }
+
+    fn member(e: *Evaluator, base: Value, name_token: TokenIndex) EvalError!Value {
+        const name = e.nameOf(name_token);
+        switch (base) {
+            .object => |fields| for (fields) |field| {
+                if (std.mem.eql(u8, field.name, name)) return field.value;
+            },
+            .library => |lib| {
+                if (lib.get(name)) |m| return m.value;
+                // Then the fields of the library's own value.
+                if (lib.value) |own| return e.member(own, name_token);
+            },
+            else => return e.fail(name_token, "{s} has no field '{s}'", .{ base.kindName(), name }),
+        }
+        return e.fail(name_token, "no field or member named '{s}'", .{name});
+    }
+
+    fn callFunction(e: *Evaluator, node: Node.Index, callee: Value, args: []const Value) EvalError!Value {
+        const token = e.tree.firstToken(node);
+        if (callee != .function) return e.fail(token, "cannot call {s}", .{callee.kindName()});
+        var ctx: value_types.Context = .{ .arena = e.arena, .userdata = callee.function.userdata };
+        return callee.function.call(&ctx, args) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.CallFailed => e.fail(token, "{s}", .{ctx.message orelse "call failed"}),
+        };
+    }
+
+    // -- Numbers --------------------------------------------------------------
+
+    fn parseNumber(e: *Evaluator, token: TokenIndex) EvalError!Value.Number {
+        const text = e.slice(token);
+        // The parser checked the syntax; only the range can still be wrong.
+        const digits = try std.mem.replaceOwned(u8, e.arena, text, "_", "");
+        const is_prefixed = digits.len > 2 and digits[0] == '0' and std.ascii.isAlphabetic(digits[1]);
+        if (!is_prefixed and std.mem.indexOfAny(u8, digits, ".eE") != null) {
+            return .{ .float = std.fmt.parseFloat(f64, digits) catch unreachable };
+        }
+        const int = std.fmt.parseInt(i64, digits, 0) catch |err| switch (err) {
+            error.Overflow => return e.fail(token, "integer '{s}' does not fit into 64 bits", .{text}),
+            error.InvalidCharacter => unreachable,
+        };
+        return .{ .int = int };
+    }
+
+    fn negate(e: *Evaluator, value: Value, token: TokenIndex) EvalError!Value {
+        return switch (value) {
+            .int => |i| if (i == std.math.minInt(i64)) e.fail(token, "negation overflows", .{}) else .{ .int = -i },
+            .float => |f| .{ .float = -f },
+            .quantity => |q| .{ .quantity = .{ .number = asNumber(try e.negate(numberValue(q.number), token)).?, .unit = q.unit } },
+            else => e.fail(token, "cannot negate {s}", .{value.kindName()}),
+        };
+    }
+
+    fn evalBinary(e: *Evaluator, node: Node.Index) EvalError!Value {
+        const d = e.data(node);
+        const op_token = e.mainToken(node);
+        const op = e.tree.tokenTag(op_token);
+        const lhs = try e.evalValue(d.lhs);
+        switch (op) {
+            .keyword_orelse => return if (lhs == .null) e.evalExpr(d.rhs) else lhs,
+            .keyword_and, .keyword_or => {
+                if (lhs != .bool) return e.fail(op_token, "'{s}' needs bools, found {s}", .{ e.slice(op_token), lhs.kindName() });
+                // Short circuit.
+                if (lhs.bool == (op == .keyword_or)) return lhs;
+                const rhs = try e.evalValue(d.rhs);
+                if (rhs != .bool) return e.fail(op_token, "'{s}' needs bools, found {s}", .{ e.slice(op_token), rhs.kindName() });
+                return rhs;
+            },
+            else => {},
+        }
+
+        const rhs = try e.evalValue(d.rhs);
+        switch (op) {
+            .equal_equal => return .{ .bool = eql(lhs, rhs) },
+            .bang_equal => return .{ .bool = !eql(lhs, rhs) },
+            .angle_bracket_left, .angle_bracket_left_equal, .angle_bracket_right, .angle_bracket_right_equal => {
+                const order = try e.compare(lhs, rhs, op_token);
+                return .{ .bool = switch (op) {
+                    .angle_bracket_left => order == .lt,
+                    .angle_bracket_left_equal => order != .gt,
+                    .angle_bracket_right => order == .gt,
+                    .angle_bracket_right_equal => order != .lt,
+                    else => unreachable,
+                } };
+            },
+            .plus, .minus, .asterisk, .slash, .percent => return e.arithmetic(op, lhs, rhs, op_token),
+            else => unreachable,
+        }
+    }
+
+    fn compare(e: *Evaluator, lhs: Value, rhs: Value, token: TokenIndex) EvalError!std.math.Order {
+        if (asNumber(lhs)) |a| if (asNumber(rhs)) |b| return orderNumbers(a, b);
+        if (lhs == .quantity and rhs == .quantity and lhs.quantity.unit == rhs.quantity.unit) {
+            return orderNumbers(lhs.quantity.number, rhs.quantity.number);
+        }
+        return e.fail(token, "cannot compare {s} and {s}", .{ lhs.kindName(), rhs.kindName() });
+    }
+
+    fn arithmetic(e: *Evaluator, op: Token.Tag, lhs: Value, rhs: Value, token: TokenIndex) EvalError!Value {
+        if (asNumber(lhs)) |a| if (asNumber(rhs)) |b| return numberValue(try e.numberOp(op, a, b, token));
+
+        // Quantities: same unit for + - and division of two quantities,
+        // a plain number for scaling.
+        if (lhs == .quantity) {
+            const q = lhs.quantity;
+            if (rhs == .quantity and rhs.quantity.unit == q.unit) switch (op) {
+                .plus, .minus => return .{ .quantity = .{ .number = try e.numberOp(op, q.number, rhs.quantity.number, token), .unit = q.unit } },
+                .slash => return numberValue(try e.numberOp(op, q.number, rhs.quantity.number, token)),
+                else => {},
+            };
+            if (asNumber(rhs)) |b| switch (op) {
+                .asterisk, .slash => return .{ .quantity = .{ .number = try e.numberOp(op, q.number, b, token), .unit = q.unit } },
+                else => {},
+            };
+        }
+        if (rhs == .quantity and op == .asterisk) {
+            if (asNumber(lhs)) |a| return .{ .quantity = .{ .number = try e.numberOp(op, a, rhs.quantity.number, token), .unit = rhs.quantity.unit } };
+        }
+        if (lhs == .quantity and rhs == .quantity) {
+            return e.fail(token, "cannot apply '{s}' to quantities in '{s}' and '{s}'", .{ e.slice(token), lhs.quantity.unit.name, rhs.quantity.unit.name });
+        }
+        return e.fail(token, "cannot apply '{s}' to {s} and {s}", .{ e.slice(token), lhs.kindName(), rhs.kindName() });
+    }
+
+    fn numberOp(e: *Evaluator, op: Token.Tag, a: Value.Number, b: Value.Number, token: TokenIndex) EvalError!Value.Number {
+        if (a == .int and b == .int) {
+            const x = a.int;
+            const y = b.int;
+            const result = switch (op) {
+                .plus => @addWithOverflow(x, y),
+                .minus => @subWithOverflow(x, y),
+                .asterisk => @mulWithOverflow(x, y),
+                .slash, .percent => {
+                    if (y == 0) return e.fail(token, "division by zero", .{});
+                    if (x == std.math.minInt(i64) and y == -1) return e.fail(token, "integer overflow", .{});
+                    return .{ .int = if (op == .slash) @divTrunc(x, y) else @rem(x, y) };
+                },
+                else => unreachable,
+            };
+            if (result[1] != 0) return e.fail(token, "integer overflow", .{});
+            return .{ .int = result[0] };
+        }
+        const x = toFloat(a);
+        const y = toFloat(b);
+        return .{ .float = switch (op) {
+            .plus => x + y,
+            .minus => x - y,
+            .asterisk => x * y,
+            .slash => x / y,
+            .percent => @rem(x, y),
+            else => unreachable,
+        } };
+    }
+
+    // -- Strings --------------------------------------------------------------
+
+    /// Builds a string from `string` nodes or `multiline_string_line` nodes
+    /// (joined with newlines).
+    fn evalString(e: *Evaluator, nodes: []const Node.Index) EvalError!Value {
+        var text: std.ArrayList(u8) = .empty;
+        for (nodes, 0..) |node, i| {
+            if (i != 0) try text.append(e.arena, '\n');
+            for (e.tree.containerItems(node)) |part| {
+                switch (e.tag(part)) {
+                    .string_text => try decodeEscapes(e.arena, &text, e.slice(e.mainToken(part))),
+                    .string_ref => {
+                        const value = try e.evalValue(e.data(part).lhs);
+                        try e.formatInto(&text, value, e.mainToken(part));
+                    },
+                    else => unreachable,
+                }
+            }
+        }
+        return .{ .string = text.items };
+    }
+
+    fn formatInto(e: *Evaluator, text: *std.ArrayList(u8), value: Value, token: TokenIndex) EvalError!void {
+        switch (value) {
+            .string => |s| try text.appendSlice(e.arena, s),
+            .int, .float, .bool, .enum_literal, .quantity => try text.print(e.arena, "{f}", .{fmtScalar(value)}),
+            else => return e.fail(token, "{s} cannot be used in a string", .{value.kindName()}),
+        }
+    }
+};
+
+/// Formats numbers, bools, enum literals and quantities as text.
+pub fn fmtScalar(value: Value) std.fmt.Alt(Value, formatScalar) {
+    return .{ .data = value };
+}
+
+fn formatScalar(value: Value, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    switch (value) {
+        .int => |i| try w.print("{d}", .{i}),
+        .float => |f| try w.print("{d}", .{f}),
+        .bool => |b| try w.writeAll(if (b) "true" else "false"),
+        .enum_literal => |name| try w.writeAll(name),
+        .quantity => |q| {
+            try formatScalar(numberValue(q.number), w);
+            try w.writeAll(q.unit.name);
+        },
+        else => unreachable,
+    }
+}
+
+fn decodeEscapes(arena: Allocator, out: *std.ArrayList(u8), raw: []const u8) Allocator.Error!void {
+    var i: usize = 0;
+    while (i < raw.len) : (i += 1) {
+        if (raw[i] != '\\') {
+            try out.append(arena, raw[i]);
+            continue;
+        }
+        // The parser checked every escape.
+        i += 1;
+        switch (raw[i]) {
+            'n' => try out.append(arena, '\n'),
+            'r' => try out.append(arena, '\r'),
+            't' => try out.append(arena, '\t'),
+            'x' => {
+                try out.append(arena, std.fmt.parseInt(u8, raw[i + 1 ..][0..2], 16) catch unreachable);
+                i += 2;
+            },
+            'u' => {
+                const end = std.mem.indexOfScalarPos(u8, raw, i, '}').?;
+                const codepoint = std.fmt.parseInt(u21, raw[i + 2 .. end], 16) catch unreachable;
+                var buf: [4]u8 = undefined;
+                const len = std.unicode.utf8Encode(codepoint, &buf) catch unreachable;
+                try out.appendSlice(arena, buf[0..len]);
+                i = end;
+            },
+            else => |c| try out.append(arena, c),
+        }
+    }
+}
+
+fn asNumber(value: Value) ?Value.Number {
+    return switch (value) {
+        .int => |i| .{ .int = i },
+        .float => |f| .{ .float = f },
+        else => null,
+    };
+}
+
+fn numberValue(n: Value.Number) Value {
+    return switch (n) {
+        .int => |i| .{ .int = i },
+        .float => |f| .{ .float = f },
+    };
+}
+
+fn toFloat(n: Value.Number) f64 {
+    return switch (n) {
+        .int => |i| @floatFromInt(i),
+        .float => |f| f,
+    };
+}
+
+fn orderNumbers(a: Value.Number, b: Value.Number) std.math.Order {
+    if (a == .int and b == .int) return std.math.order(a.int, b.int);
+    return std.math.order(toFloat(a), toFloat(b));
+}
+
+/// Deep equality. Integers and floats compare by value.
+pub fn eql(a_raw: Value, b_raw: Value) bool {
+    const a = a_raw.resolved();
+    const b = b_raw.resolved();
+    if (asNumber(a)) |x| if (asNumber(b)) |y| return orderNumbers(x, y) == .eq;
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+    return switch (a) {
+        .int, .float => unreachable,
+        .null => true,
+        .bool => |x| x == b.bool,
+        .string => |x| std.mem.eql(u8, x, b.string),
+        .enum_literal => |x| std.mem.eql(u8, x, b.enum_literal),
+        .quantity => |x| x.unit == b.quantity.unit and orderNumbers(x.number, b.quantity.number) == .eq,
+        .list => |x| {
+            if (x.len != b.list.len) return false;
+            for (x, b.list) |p, q| if (!eql(p, q)) return false;
+            return true;
+        },
+        .object => |x| {
+            if (x.len != b.object.len) return false;
+            for (x, b.object) |p, q| {
+                if (!std.mem.eql(u8, p.name, q.name) or !eql(p.value, q.value)) return false;
+            }
+            return true;
+        },
+        .function => |x| x == b.function,
+        .library => |x| x == b.library,
+        .unit => |x| x == b.unit,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+const testing = std.testing;
+const stdlib = @import("stdlib.zig");
+const convert = @import("convert.zig");
+
+const TestRun = struct {
+    arena: std.heap.ArenaAllocator,
+    lib: Library,
+    tree: Ast,
+    result: Result,
+
+    fn deinit(run: *TestRun) void {
+        run.lib.deinit(testing.allocator);
+        run.arena.deinit();
+    }
+};
+
+/// Parses, resolves and evaluates `source` with the default std library.
+fn testRun(run: *TestRun, source: [:0]const u8) !void {
+    run.arena = .init(testing.allocator);
+    errdefer run.arena.deinit();
+    const arena = run.arena.allocator();
+    run.lib = try stdlib.createStdLibrary(testing.allocator, .{});
+    errdefer run.lib.deinit(testing.allocator);
+    const libraries: []const Library.Named = &.{.{ .name = "std", .library = &run.lib }};
+
+    run.tree = try Ast.parse(arena, source);
+    try testing.expectEqual(@as(usize, 0), run.tree.errors.len);
+    const sema = try arena.create(Sema);
+    sema.* = try Sema.analyze(arena, &run.tree, .{ .libraries = libraries });
+    try testing.expectEqual(@as(usize, 0), sema.errors.len);
+    run.result = try evaluate(arena, &run.tree, sema, .{ .libraries = libraries });
+}
+
+/// Compares the evaluated document, written as single-line JSON.
+fn testEval(source: [:0]const u8, expected_json: []const u8) !void {
+    var run: TestRun = undefined;
+    try testRun(&run, source);
+    defer run.deinit();
+    for (run.result.errors) |err| std.debug.print("unexpected error: {s}\n", .{err.message});
+    try testing.expectEqual(@as(usize, 0), run.result.errors.len);
+
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var report: convert.Report = .{ .arena = run.arena.allocator() };
+    try convert.write(.json, run.result.value, &out.writer, &report);
+    // Compare without layout.
+    var compact: std.ArrayList(u8) = .empty;
+    defer compact.deinit(testing.allocator);
+    var in_string = false;
+    for (out.written(), 0..) |c, i| {
+        if (c == '"' and (i == 0 or out.written()[i - 1] != '\\')) in_string = !in_string;
+        if (!in_string and (c == ' ' or c == '\n')) continue;
+        try compact.append(testing.allocator, c);
+    }
+    try testing.expectEqualStrings(expected_json, compact.items);
+}
+
+fn testEvalError(source: [:0]const u8, expected_message: []const u8) !void {
+    var run: TestRun = undefined;
+    try testRun(&run, source);
+    defer run.deinit();
+    try testing.expectEqual(@as(usize, 1), run.result.errors.len);
+    try testing.expectEqualStrings(expected_message, run.result.errors[0].message);
+}
+
+test "literals and arithmetic" {
+    try testEval("a: 1 + 2 * 3, b: 7 / 2, c: 7.0 / 2, d: -7 % 3, e: 0x10 + 1_000, f: 1e3",
+        \\{"a":7,"b":3,"c":3.5,"d":-1,"e":1016,"f":1000.0}
+    );
+    try testEval("a: 1 < 2, b: 2.5 >= 3, c: 1 == 1.0, d: [1, \"x\"] == [1, \"x\"], e: .linux != .windows",
+        \\{"a":true,"b":false,"c":true,"d":true,"e":true}
+    );
+    try testEvalError("a: 9223372036854775807 + 1", "integer overflow");
+    try testEvalError("a: 1 / 0", "division by zero");
+    try testEvalError("a: 1 + \"x\"", "cannot apply '+' to an integer and a string");
+    try testEvalError("a: 99999999999999999999", "integer '99999999999999999999' does not fit into 64 bits");
+}
+
+test "quantities" {
+    try testEval("use std, use pt: std.units.pt, a: 2 * 3pt + 1pt, b: 12pt / 4pt, c: -2pt, d: 3pt > 2pt",
+        \\{"a":{"value":7,"unit":"pt"},"b":3,"c":{"value":-2,"unit":"pt"},"d":true}
+    );
+    try testEvalError("use std, use pt: std.units.pt, use cm: std.units.cm, a: 1pt + 1cm", "cannot apply '+' to quantities in 'pt' and 'cm'");
+}
+
+test "references and laziness" {
+    // Forward references, paths through aliases, private `use` objects.
+    try testEval("a: b.c, b: d, d{ c: 1 }, use u{ x: 2 }, e: u.x",
+        \\{"a":1,"b":{"c":1},"d":{"c":1},"e":2}
+    );
+    try testEvalError("a: b, b: a", "'a' depends on itself");
+    try testEvalError("use x: x", "'x' depends on itself");
+    // Errors in unused bindings are still reported.
+    try testEvalError("use x: 1 + true, a: 1", "cannot apply '+' to an integer and a bool");
+}
+
+test "strings" {
+    try testEval(
+        \\meta{ name: "sdn", version: 3 }
+        \\a: "$meta.name-$meta.version, \$5 \u{e4}\x41\n$meta.name#.x"
+        \\b:
+        \\  \\line $meta.name
+        \\  \\"two"
+        \\c:
+        \\  #\\raw $x \n
+        \\  #\\
+    ,
+        \\{"meta":{"name":"sdn","version":3},"a":"sdn-3, $5 äA\nsdn.x","b":"line sdn\n\"two\"","c":"raw $x \\n\n"}
+    );
+    try testEvalError("o{}, a: \"$o\"", "an object cannot be used in a string");
+}
+
+test "control flow" {
+    try testEval(
+        \\a: if (1 < 2) "yes" else "no"
+        \\b: switch (.b) { .a => 1, .b, .c => 2, else => 3 }
+        \\c: switch (5) { 1 => 1, else => 0 }
+        \\d: null orelse 4
+        \\e: false and (1 / 0 == 0)
+        \\f: [10, 20, 30][1]
+    ,
+        \\{"a":"yes","b":2,"c":0,"d":4,"e":false,"f":20}
+    );
+    try testEvalError("a: switch (1) { 2 => 0 }", "no switch prong matches");
+    try testEvalError("a: if (1) 2 else 3", "'if' needs a bool, found an integer");
+    try testEvalError("a: [1][1]", "index 1 is out of bounds for a list of length 1");
+}
+
+test "calls" {
+    try testEval("use std, a: std.math.pow(2, 10), c: std.math.max(1, 2.5)",
+        \\{"a":1024,"c":2.5}
+    );
+    try testEvalError("use std, a: std.math.pow(2)", "expected 2 argument(s), found 1");
+    try testEvalError("a: 1(2)", "cannot call an integer");
+}
+
+test "raw identifiers" {
+    try testEval(
+        \\@"content-type": "text"
+        \\@"if": 1
+        \\a: @"if" + 1
+        \\b: "$@"content-type"!"
+        \\c: .@"x y"
+        \\o{ @"a b": 2 }
+        \\d: o.@"a b"
+    ,
+        \\{"content-type":"text","if":1,"a":2,"b":"text!","c":"x y","o":{"a b":2},"d":2}
+    );
+}
+
+test "libraries with their own value" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+
+    var host: Library = .{};
+    defer host.deinit(gpa);
+    const os = try host.addLibrary(gpa, "os", "");
+    os.value = .{ .string = "linux" };
+    try os.put(gpa, "theme", .{ .string = "dark" }, "");
+    const cfg = try host.addLibrary(gpa, "cfg", "");
+    cfg.value = .{ .object = &.{.{ .name = "x", .value = .{ .int = 1 } }} };
+    const libraries: []const Library.Named = &.{.{ .name = "host", .library = &host }};
+
+    var tree = try Ast.parse(arena.allocator(),
+        \\use host
+        \\a: host.os
+        \\b: host.os.theme
+        \\c: "$host.os"
+        \\d: host.os == "linux"
+        \\e: host.cfg.x
+    );
+    const sema = try Sema.analyze(arena.allocator(), &tree, .{ .libraries = libraries });
+    try testing.expectEqual(@as(usize, 0), sema.errors.len);
+    const result = try evaluate(arena.allocator(), &tree, &sema, .{ .libraries = libraries });
+    try testing.expectEqual(@as(usize, 0), result.errors.len);
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var report: convert.Report = .{ .arena = arena.allocator() };
+    try convert.write(.json, result.value, &out.writer, &report);
+    try testing.expectEqualStrings(
+        \\{
+        \\  "a": "linux",
+        \\  "b": "dark",
+        \\  "c": "linux",
+        \\  "d": true,
+        \\  "e": 1
+        \\}
+        \\
+    , out.written());
+}
+
+test "list documents" {
+    try testEval("[ { use x: 1, y: x }, 2 ]",
+        \\[{"y":1},2]
+    );
+}
+
+test "showcase file evaluates with a host-extended std" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+
+    var lib = try stdlib.createStdLibrary(gpa, .{});
+    defer lib.deinit(gpa);
+    try lib.put(gpa, "screen", .{ .function = &screen_fn }, "");
+    try lib.getLibrary("os").?.put(gpa, "theme", .null, "");
+    const libraries: []const Library.Named = &.{.{ .name = "std", .library = &lib }};
+
+    var tree = try Ast.parse(arena.allocator(), @embedFile("test.sdn"));
+    const sema = try Sema.analyze(arena.allocator(), &tree, .{ .libraries = libraries });
+    try testing.expectEqual(@as(usize, 0), sema.errors.len);
+    const result = try evaluate(arena.allocator(), &tree, &sema, .{ .libraries = libraries });
+    for (result.errors) |err| {
+        const loc = tree.tokenLocation(err.token);
+        std.debug.print("test.sdn:{d}:{d}: {s}\n", .{ loc.line + 1, loc.column + 1, err.message });
+    }
+    try testing.expectEqual(@as(usize, 0), result.errors.len);
+
+    const root = result.value;
+    const field = struct {
+        fn get(v: Value, name: []const u8) Value {
+            for (v.object) |f| if (std.mem.eql(u8, f.name, name)) return f.value;
+            unreachable;
+        }
+    }.get;
+    const meta = field(root, "meta");
+    const app = field(root, "app");
+    try testing.expectEqualStrings("showcase-3", field(meta, "fullName").string);
+    try testing.expectEqualStrings("hello, however showcase.a.reference only references meta.name", field(meta, "description").string);
+    try testing.expectEqualStrings("showcase-experimental", field(app, "name").string);
+    try testing.expectEqual(@as(i64, 69), field(app, "size").quantity.number.int);
+    try testing.expectEqualStrings("dark", field(app, "theme").string);
+    try testing.expectEqualStrings("showcase is released under the \"MIT License\"\nCopyright (c) 2026, costs $0", field(app, "license").string);
+    try testing.expectEqual(@as(usize, 4), field(root, "matrix").list.len);
+}
+
+const screen_fn: value_types.Function = .{ .call = screen };
+fn screen(ctx: *value_types.Context, args: []const Value) value_types.Error!Value {
+    try ctx.expectArgs(args, 1);
+    return args[0];
+}

@@ -7,8 +7,9 @@
 //!     string_start string_text string_ref identifier period identifier
 //!     string_text string_end
 //!
-//! Each line of a multiline string is lexed the same way after its
-//! `multiline_string_start` (`\\`); the line ends at the newline.
+//! Each line of a multiline string is lexed the same way, between
+//! `multiline_string_start` (`\\`) and a zero-length `multiline_string_end`
+//! at the end of the line.
 //! Raw string lines (`#\\ ...`) are a single token each.
 
 const std = @import("std");
@@ -43,6 +44,7 @@ pub const Token = struct {
         invalid,
         eof,
 
+        /// `name` or `@"any name"`. See `Ast.identifierName`.
         identifier,
         number_literal,
 
@@ -57,6 +59,8 @@ pub const Token = struct {
         string_end,
         /// `\\` starting one line of a multiline string.
         multiline_string_start,
+        /// Zero-length token at the end of a multiline string line.
+        multiline_string_end,
         /// `#\\ ...` up to (not including) the newline. No escapes, no interpolation.
         raw_string_line,
 
@@ -109,6 +113,7 @@ pub const Token = struct {
                 .number_literal,
                 .string_text,
                 .string_ref,
+                .multiline_string_end,
                 .raw_string_line,
                 .container_doc_comment,
                 .doc_comment,
@@ -159,6 +164,7 @@ pub const Token = struct {
                 .number_literal => "a number literal",
                 .string_text => "string text",
                 .string_ref => "a string reference",
+                .multiline_string_end => "end of line",
                 .raw_string_line => "a raw string",
                 .container_doc_comment, .doc_comment => "a doc comment",
                 else => unreachable,
@@ -247,6 +253,29 @@ fn stringState(is_multiline: bool) State {
 }
 
 /// Lexes one token of a `$a.b` reference, or returns null at its end.
+/// Whether a name (`abc` or `@"..."`) starts `offset` bytes ahead.
+fn isNameStart(self: *const Tokenizer, offset: usize) bool {
+    const c = self.peekByte(offset);
+    return isIdentStart(c) or (c == '@' and self.peekByte(offset + 1) == '"');
+}
+
+/// Lexes `@"..."` starting at the `@`. The name can't contain `"` or a
+/// newline and can't be empty; there are no escapes.
+fn rawIdentifier(self: *Tokenizer) Token.Tag {
+    const name_start = self.index + 2;
+    self.advance(2);
+    while (true) switch (self.peekByte(0)) {
+        '"' => {
+            const empty = self.index == name_start;
+            self.advance(1);
+            return if (empty) .invalid else .identifier;
+        },
+        '\n' => return .invalid,
+        0 => if (self.index >= self.buffer.len) return .invalid else self.advance(1),
+        else => self.advance(1),
+    };
+}
+
 fn nextStringRef(self: *Tokenizer, is_multiline: bool) ?Token {
     const start = self.index;
     const c = self.peekByte(0);
@@ -254,15 +283,16 @@ fn nextStringRef(self: *Tokenizer, is_multiline: bool) ?Token {
         if (c == '$') {
             self.advance(1);
             // A `$` without a name is a lone `string_ref`; the parser reports it.
-            if (!isIdentStart(self.peekByte(0))) self.state = stringState(is_multiline);
+            if (!self.isNameStart(0)) self.state = stringState(is_multiline);
             break :blk .string_ref;
         }
         if (isIdentStart(c)) {
             _ = self.nextIdent(start);
             break :blk .identifier;
         }
+        if (self.isNameStart(0)) break :blk self.rawIdentifier();
         // A `.` only continues the reference if a name follows.
-        if (c == '.' and isIdentStart(self.peekByte(1))) {
+        if (c == '.' and self.isNameStart(1)) {
             self.advance(1);
             break :blk .period;
         }
@@ -282,12 +312,16 @@ fn nextString(self: *Tokenizer, is_multiline: bool) Token {
     const tag: Token.Tag = while (true) {
         const c = self.peekByte(0);
         if (c == '\n' or (c == 0 and self.index >= self.buffer.len)) {
-            self.state = .code;
             // A `"` string must end on its line.
-            if (!is_multiline) break .invalid;
-            // An empty rest of the line produces no token.
-            if (start == self.index) return self.code();
-            break .string_text;
+            if (!is_multiline) {
+                self.state = .code;
+                break .invalid;
+            }
+            // Text before the end of the line comes first; the next call
+            // starts here again and returns the end token.
+            if (start != self.index) break .string_text;
+            self.state = .code;
+            break .multiline_string_end;
         }
         if (is_escaped) {
             is_escaped = false;
@@ -369,6 +403,12 @@ fn code(self: *Tokenizer) Token {
             self.advance(1);
             self.state = .multiline_string;
             break :blk .multiline_string_start;
+        },
+        '@' => blk: {
+            if (self.peekByte(0) != '"') break :blk .invalid;
+            // `nextByte` consumed the `@`.
+            self.index -= 1;
+            break :blk self.rawIdentifier();
         },
         '#' => blk: {
             if (!self.peekMatch("\\\\", 0)) break :blk .invalid;
@@ -556,15 +596,16 @@ test "multiline strings" {
         \\  \\first "line"
         \\  \\second
         \\,
-    , &.{ .identifier, .colon, .multiline_string_start, .string_text, .multiline_string_start, .string_text, .comma });
+    , &.{ .identifier, .colon, .multiline_string_start, .string_text, .multiline_string_end, .multiline_string_start, .string_text, .multiline_string_end, .comma });
     try testTexts(
         \\\\a "b" \n \$x $ref.x y
-    , &.{ "\\\\", "a \"b\" \\n \\$x ", "$", "ref", ".", "x", " y" });
+    , &.{ "\\\\", "a \"b\" \\n \\$x ", "$", "ref", ".", "x", " y", "" });
     // Lines may end right after a reference, be empty, or end at EOF.
-    try testTokenize("\\\\$a\nb", &.{ .multiline_string_start, .string_ref, .identifier, .identifier });
-    try testTokenize("\\\\\nb", &.{ .multiline_string_start, .identifier });
-    try testTokenize("\\\\a", &.{ .multiline_string_start, .string_text });
-    try testTokenize("\\\\", &.{.multiline_string_start});
+    try testTokenize("\\\\$a\nb", &.{ .multiline_string_start, .string_ref, .identifier, .multiline_string_end, .identifier });
+    try testTokenize("\\\\$\nb", &.{ .multiline_string_start, .string_ref, .multiline_string_end, .identifier });
+    try testTokenize("\\\\\nb", &.{ .multiline_string_start, .multiline_string_end, .identifier });
+    try testTokenize("\\\\a", &.{ .multiline_string_start, .string_text, .multiline_string_end });
+    try testTokenize("\\\\", &.{ .multiline_string_start, .multiline_string_end });
     try testTokenize("\\", &.{.invalid});
 }
 
@@ -579,6 +620,18 @@ test "raw strings" {
     try testTexts("#\\\\raw $a\nb", &.{ "#\\\\raw $a", "b" });
     try testTokenize("# a", &.{ .invalid, .identifier });
     try testTokenize("#\\a", &.{ .invalid, .invalid, .identifier });
+}
+
+test "raw identifiers" {
+    try testTexts("@\"a b\": @\"if\"", &.{ "@\"a b\"", ":", "@\"if\"" });
+    // Keywords written as `@"..."` are plain identifiers.
+    try testTokenize("@\"if\"", &.{.identifier});
+    try testTokenize("@\"\"", &.{.invalid});
+    try testTokenize("@\"abc\nx", &.{ .invalid, .identifier });
+    try testTokenize("@x", &.{ .invalid, .identifier });
+    // In references too.
+    try testTexts("\"$@\"a-b\".c x\"", &.{ "\"", "$", "@\"a-b\"", ".", "c", " x", "\"" });
+    try testTexts("\"$a.@\"b c\"\"", &.{ "\"", "$", "a", ".", "@\"b c\"", "\"" });
 }
 
 test "unterminated string" {
@@ -608,12 +661,12 @@ test "line numbers" {
         \\d
     ;
     const expected = [_]struct { []const u8, usize }{
-        .{ "a", 0 },       .{ ":", 0 }, .{ "1", 0 },
-        .{ "/// doc", 1 }, .{ "b", 3 }, .{ ":", 3 },
-        .{ "\"", 3 },      .{ "x", 3 }, .{ "\"", 3 },
-        .{ "c", 4 },       .{ ":", 4 }, .{ "\\\\", 5 },
-        .{ "$", 5 },       .{ "x", 5 }, .{ "#\\\\raw", 6 },
-        .{ "d", 7 },
+        .{ "a", 0 },        .{ ":", 0 }, .{ "1", 0 },
+        .{ "/// doc", 1 },  .{ "b", 3 }, .{ ":", 3 },
+        .{ "\"", 3 },       .{ "x", 3 }, .{ "\"", 3 },
+        .{ "c", 4 },        .{ ":", 4 }, .{ "\\\\", 5 },
+        .{ "$", 5 },        .{ "x", 5 }, .{ "", 5 },
+        .{ "#\\\\raw", 6 }, .{ "d", 7 },
     };
     var tokenizer = Tokenizer.init(source);
     for (expected) |e| {

@@ -63,12 +63,6 @@ fn tokenSlice(p: *const Parse, token: TokenIndex) []const u8 {
     return p.source[p.token_starts[token]..p.token_ends[token]];
 }
 
-/// Whether the current token has the given tag and starts right where the
-/// previous one ends.
-fn touchesPrevious(p: *const Parse, tag: Token.Tag) bool {
-    return p.current() == tag and p.token_starts[p.tok_i] == p.token_ends[p.tok_i - 1];
-}
-
 /// Whether a newline separates `token` from the token before it.
 fn newlineBefore(p: *const Parse, token: TokenIndex) bool {
     if (token == 0) return true;
@@ -593,53 +587,48 @@ fn parseRawString(p: *Parse) Error!Node.Index {
         try p.warn(.mixed_multiline_string);
         // Skip the `\\` lines so they don't cause follow-up errors.
         while (p.current() == .multiline_string_start) {
-            p.tok_i += 1;
-            while (p.current() != .eof and !p.newlineBefore(p.tok_i)) p.tok_i += 1;
+            while (p.current() != .eof and p.current() != .multiline_string_end) p.tok_i += 1;
+            _ = p.eatToken(.multiline_string_end);
         }
     }
     return p.addNode(.raw_string, first, first, last);
 }
 
-/// Parses string parts up to and including the closing `"`, or up to the end
-/// of the line for a multiline string. Returns a `Container` index in extra_data.
+/// Parses string parts up to and including the closing `string_end`, or
+/// `multiline_string_end` for a multiline line. Returns a `Container` index
+/// in extra_data.
 fn parseStringParts(p: *Parse, multiline: bool) Error!u32 {
     const top = p.scratch.items.len;
     defer p.scratch.shrinkRetainingCapacity(top);
 
+    const end_tag: Token.Tag = if (multiline) .multiline_string_end else .string_end;
     while (true) {
         const tag = p.current();
+        if (tag == end_tag) break;
         switch (tag) {
-            .string_end => if (!multiline) break else return p.fail(.unterminated_string),
             .string_text => {
                 try p.checkEscapes(p.tok_i);
                 try p.scratch.append(p.gpa, try p.addNode(.string_text, p.nextToken(), 0, 0));
             },
             .string_ref => {
                 const dollar = p.nextToken();
-                // The path tokens touch each other. Checking that matters at
-                // the end of a multiline line, where the next token is
-                // already on the next line.
-                if (!p.touchesPrevious(.identifier)) {
+                // The tokenizer only emits path tokens directly after `$`,
+                // and a `.` only when a name follows it.
+                const name = p.eatToken(.identifier) orelse {
                     try p.warnAt(dollar, .unescaped_dollar);
                     continue;
-                }
-                var path = try p.addNode(.identifier, p.nextToken(), 0, 0);
-                while (p.touchesPrevious(.period)) {
-                    const dot = p.nextToken();
-                    path = try p.addNode(.field_access, dot, path, p.nextToken());
+                };
+                var path = try p.addNode(.identifier, name, 0, 0);
+                while (p.eatToken(.period)) |dot| {
+                    path = try p.addNode(.field_access, dot, path, try p.expectToken(.identifier));
                 }
                 try p.scratch.append(p.gpa, try p.addNode(.string_ref, dollar, path, 0));
             },
-            .invalid => return p.fail(.unterminated_string),
-            // A multiline line ends with the first token after its parts.
-            else => if (multiline) break else return p.fail(.unterminated_string),
+            else => return p.fail(.unterminated_string),
         }
     }
     const parts = try p.listToSpan(p.scratch.items[top..]);
-    // The `"` for a normal string; the last token of the line (the `\\`
-    // if the line is empty) for a multiline string.
-    const close = if (multiline) p.tok_i - 1 else p.nextToken();
-    return p.addExtra(Node.Container{ .start = parts.start, .end = parts.end, .close = close });
+    return p.addExtra(Node.Container{ .start = parts.start, .end = parts.end, .close = p.nextToken() });
 }
 
 /// Reports the first invalid escape in a `string_text` token.

@@ -3,6 +3,17 @@
 pub const Tokenizer = @import("Tokenizer.zig");
 pub const Token = Tokenizer.Token;
 pub const Ast = @import("Ast.zig");
+pub const Sema = @import("Sema.zig");
+pub const Eval = @import("Eval.zig");
+pub const convert = @import("convert.zig");
+pub const overrides = @import("overrides.zig");
+pub const Library = @import("Library.zig");
+pub const Value = @import("Value.zig").Value;
+pub const Unit = @import("Value.zig").Unit;
+pub const Function = @import("Value.zig").Function;
+pub const CallContext = @import("Value.zig").Context;
+pub const stdlib = @import("stdlib.zig");
+pub const createStdLibrary = stdlib.createStdLibrary;
 
 test {
     @import("std").testing.refAllDecls(@This());
