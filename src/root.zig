@@ -7,6 +7,14 @@ pub const Sema = @import("Sema.zig");
 pub const Eval = @import("Eval.zig");
 pub const convert = @import("convert.zig");
 pub const overrides = @import("overrides.zig");
+
+/// Reading SDN into Zig types, see `typed.zig`.
+pub const typed = @import("typed.zig");
+pub const eval = typed.eval;
+pub const fromValue = typed.fromValue;
+pub const Parsed = typed.Parsed;
+pub const Diagnostics = typed.Diagnostics;
+pub const EvalOptions = typed.Options;
 pub const Library = @import("Library.zig");
 pub const Value = @import("Value.zig").Value;
 pub const Unit = @import("Value.zig").Unit;

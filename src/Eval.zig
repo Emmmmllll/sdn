@@ -310,6 +310,12 @@ const Evaluator = struct {
 
     fn callFunction(e: *Evaluator, node: Node.Index, callee: Value, args: []const Value) EvalError!Value {
         const token = e.tree.firstToken(node);
+        // `.init(...)` waits for the target type to find `init`.
+        if (callee == .enum_literal) {
+            const call = try e.arena.create(Value.DeclCall);
+            call.* = .{ .name = callee.enum_literal, .args = args };
+            return .{ .decl_call = call };
+        }
         if (callee != .function) return e.fail(token, "cannot call {s}", .{callee.kindName()});
         var ctx: value_types.Context = .{ .arena = e.arena, .userdata = callee.function.userdata };
         return callee.function.call(&ctx, args) catch |err| switch (err) {
@@ -578,6 +584,11 @@ pub fn eql(a_raw: Value, b_raw: Value) bool {
             return true;
         },
         .function => |x| x == b.function,
+        .decl_call => |x| {
+            if (!std.mem.eql(u8, x.name, b.decl_call.name) or x.args.len != b.decl_call.args.len) return false;
+            for (x.args, b.decl_call.args) |p, q| if (!eql(p, q)) return false;
+            return true;
+        },
         .library => |x| x == b.library,
         .unit => |x| x == b.unit,
     };

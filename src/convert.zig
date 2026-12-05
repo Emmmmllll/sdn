@@ -92,6 +92,7 @@ fn skipReason(format: Format, value: Value) ?[]const u8 {
     return switch (value) {
         .function => "a function cannot be converted",
         .unit => "a unit cannot be converted",
+        .decl_call => "a decl literal call needs a target type (use sdn.eval)",
         .library => "a library without its own value cannot be converted",
         .float => |f| if (std.math.isFinite(f) or format == .zon) null else switch (format) {
             .json => "JSON has no infinity or NaN",
@@ -189,7 +190,7 @@ const Out = struct {
             },
             .list => |items| try out.writeList(items, depth),
             .object => |fields| try out.writeObject(fields, depth),
-            .function, .library, .unit => unreachable,
+            .function, .library, .unit, .decl_call => unreachable,
         }
     }
 

@@ -20,6 +20,15 @@ pub const Value = union(enum) {
     function: *const Function,
     library: *const Library,
     unit: *const Unit,
+    /// `.name(args)` or `.name{ ... }`: a call of a decl literal. It is
+    /// resolved when the value is converted into a Zig type that has a
+    /// function `name` (see `sdn.eval`).
+    decl_call: *const DeclCall,
+
+    pub const DeclCall = struct {
+        name: []const u8,
+        args: []const Value,
+    };
 
     pub const Field = struct {
         name: []const u8,
@@ -59,6 +68,7 @@ pub const Value = union(enum) {
             .function => "a function",
             .library => "a library",
             .unit => "a unit",
+            .decl_call => "a decl literal call",
         };
     }
 };
