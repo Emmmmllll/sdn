@@ -7,9 +7,14 @@ const usage =
     \\
     \\Commands:
     \\  check <file>      Report syntax, name and evaluation errors
+    \\  fmt <file>        Format a file in place
     \\  convert <file>    Convert between SDN, JSON and ZON
     \\  ast <file>        Print the syntax tree
     \\  tokens <file>     Print the tokens of a file
+    \\
+    \\Fmt options:
+    \\  --check               Only report whether the file is formatted
+    \\  --stdout              Print the result instead of writing the file
     \\
     \\Convert options:
     \\  --from sdn|json|zon   Input format (default: from the file extension)
@@ -26,7 +31,7 @@ const usage =
     \\
 ;
 
-const Command = enum { tokens, ast, check, convert };
+const Command = enum { tokens, ast, check, fmt, convert };
 const Format = sdn.convert.Format;
 
 const Options = struct {
@@ -36,6 +41,8 @@ const Options = struct {
     to: ?Format = null,
     output: ?[]const u8 = null,
     no_std: bool = false,
+    check: bool = false,
+    stdout: bool = false,
     /// `--set` and `--cmd`, in order.
     overrides: std.ArrayList(Override) = .empty,
 
@@ -84,6 +91,30 @@ pub fn main(init: std.process.Init) !void {
             _ = try evaluateSdn(arena, err_out, options.path, source, libraries) orelse exit(out, err_out);
         },
         .convert => try convertFile(arena, io, init.environ_map, options, source, out, err_out),
+        .fmt => {
+            var tree = try sdn.Ast.parse(arena, source);
+            var diagnostics: Diagnostics = .{ .w = err_out, .tree = &tree, .path = options.path };
+            for (tree.errors) |err| try diagnostics.report(err, sdn.Ast.renderError, tree);
+            if (diagnostics.count != 0) exit(out, err_out);
+
+            var report: sdn.render.Report = .{};
+            const formatted = sdn.render.format(arena, &tree, &report) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.HasSyntaxErrors => unreachable,
+                error.CommentLost => fatal("{s}:{d}: cannot format: comments inside expressions are not supported yet", .{ options.path, report.line }),
+                error.ChangedMeaning => fatal("{s}: formatting would change the meaning of the file; this is a bug in sdn fmt", .{options.path}),
+            };
+            if (options.stdout) {
+                try out.writeAll(formatted);
+            } else if (!std.mem.eql(u8, formatted, source)) {
+                if (options.check) {
+                    try out.print("{s}\n", .{options.path});
+                    exit(out, err_out);
+                }
+                Io.Dir.cwd().writeFile(io, .{ .sub_path = options.path, .data = formatted }) catch |err|
+                    fatal("cannot write '{s}': {t}", .{ options.path, err });
+            }
+        },
     }
 }
 
@@ -118,6 +149,10 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Options {
             }
         } else if (std.mem.eql(u8, arg, "--no-std")) {
             options.no_std = true;
+        } else if (std.mem.eql(u8, arg, "--check")) {
+            options.check = true;
+        } else if (std.mem.eql(u8, arg, "--stdout")) {
+            options.stdout = true;
         } else if (std.mem.startsWith(u8, arg, "-")) {
             fatal("unknown option '{s}'\n{s}", .{ arg, usage });
         } else {

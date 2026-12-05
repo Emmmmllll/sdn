@@ -6,6 +6,7 @@ pub const Ast = @import("Ast.zig");
 pub const Sema = @import("Sema.zig");
 pub const Eval = @import("Eval.zig");
 pub const convert = @import("convert.zig");
+pub const render = @import("render.zig");
 pub const overrides = @import("overrides.zig");
 
 /// Reading SDN into Zig types, see `typed.zig`.
