@@ -1,6 +1,8 @@
 const std = @import("std");
 const Io = std.Io;
 const sdn = @import("sdn");
+const build_options = @import("build_options");
+const sdn_lsp = if (build_options.lsp) @import("sdn_lsp") else void;
 
 const usage =
     \\Usage: sdn <command> [options] <file>
@@ -8,6 +10,8 @@ const usage =
     \\Commands:
     \\  check <file>      Report syntax, name and evaluation errors
     \\  fmt <file>        Format a file in place
+    \\  lsp               Run the language server on stdin/stdout
+    \\                    (needs a build with -Dlsp=true)
     \\  convert <file>    Convert between SDN, JSON and ZON
     \\  ast <file>        Print the syntax tree
     \\  tokens <file>     Print the tokens of a file
@@ -21,17 +25,23 @@ const usage =
     \\  --to sdn|json|zon     Output format (default: json for SDN, sdn otherwise)
     \\  -o <file>             Write to a file instead of stdout
     \\
-    \\Library options (check, convert):
+    \\Library options (check, convert, lsp):
     \\  --set <path>=<value>    Set a library member to an SDN value,
     \\                          e.g. --set std.os.theme='"dark"'
     \\  --cmd <path>=<command>  Make a library member a function that runs a
     \\                          shell command with the call's arguments and
     \\                          returns its output, e.g. --cmd tools.git=git
+    \\  --lib <name>=<file>     Load a library file (written with `use lib`)
+    \\                          as the library <name>
     \\  --no-std                Don't provide the std library
+    \\
+    \\Schema options (check, convert, lsp):
+    \\  --schema <file>         Check documents against a schema file. Documents
+    \\                          can't choose their own schema then.
     \\
 ;
 
-const Command = enum { tokens, ast, check, fmt, convert };
+const Command = enum { tokens, ast, check, fmt, convert, lsp };
 const Format = sdn.convert.Format;
 
 const Options = struct {
@@ -40,11 +50,14 @@ const Options = struct {
     from: ?Format = null,
     to: ?Format = null,
     output: ?[]const u8 = null,
+    schema: ?[]const u8 = null,
     no_std: bool = false,
     check: bool = false,
     stdout: bool = false,
     /// `--set` and `--cmd`, in order.
     overrides: std.ArrayList(Override) = .empty,
+    /// `--lib name=file`, in order.
+    lib_files: std.ArrayList(struct { name: []const u8, path: []const u8 }) = .empty,
 
     const Override = struct {
         kind: enum { value, command },
@@ -69,6 +82,20 @@ pub fn main(init: std.process.Init) !void {
     }
     const options = try parseArgs(arena, args);
 
+    if (options.command == .lsp) {
+        if (comptime build_options.lsp) {
+            const setup = try buildSetup(arena, io, init.environ_map, options);
+            try sdn_lsp.runStdio(init.gpa, io, .{
+                .libraries = setup.libraries,
+                .schema = setup.schema,
+                .schema_loader = &setup.loader,
+            });
+            return;
+        } else {
+            fatal("sdn was built without the language server, rebuild with 'zig build -Dlsp=true'", .{});
+        }
+    }
+
     const source = Io.Dir.cwd().readFileAllocOptions(io, options.path, arena, .unlimited, .of(u8), 0) catch |err|
         fatal("cannot read '{s}': {t}", .{ options.path, err });
 
@@ -78,6 +105,7 @@ pub fn main(init: std.process.Init) !void {
     defer err_out.flush() catch {};
 
     switch (options.command) {
+        .lsp => unreachable,
         .tokens => try dumpTokens(out, source),
         .ast => {
             var tree = try sdn.Ast.parse(arena, source);
@@ -87,8 +115,8 @@ pub fn main(init: std.process.Init) !void {
             if (diagnostics.count != 0) exit(out, err_out);
         },
         .check => {
-            const libraries = try buildLibraries(arena, io, init.environ_map, options);
-            _ = try evaluateSdn(arena, err_out, options.path, source, libraries) orelse exit(out, err_out);
+            const setup = try buildSetup(arena, io, init.environ_map, options);
+            _ = try evaluateSdn(arena, err_out, options.path, source, setup) orelse exit(out, err_out);
         },
         .convert => try convertFile(arena, io, init.environ_map, options, source, out, err_out),
         .fmt => {
@@ -127,7 +155,8 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Options {
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         const takes_value = std.mem.eql(u8, arg, "--from") or std.mem.eql(u8, arg, "--to") or
-            std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--set") or std.mem.eql(u8, arg, "--cmd");
+            std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--set") or std.mem.eql(u8, arg, "--cmd") or
+            std.mem.eql(u8, arg, "--schema") or std.mem.eql(u8, arg, "--lib");
         if (takes_value) {
             i += 1;
             if (i == args.len) fatal("'{s}' needs a value", .{arg});
@@ -138,6 +167,12 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Options {
                 if (arg[2] == 'f') options.from = format else options.to = format;
             } else if (std.mem.eql(u8, arg, "-o")) {
                 options.output = value;
+            } else if (std.mem.eql(u8, arg, "--schema")) {
+                options.schema = value;
+            } else if (std.mem.eql(u8, arg, "--lib")) {
+                const eq = std.mem.indexOfScalar(u8, value, '=') orelse
+                    fatal("'--lib' expects <name>=<file>, found '{s}'", .{value});
+                try options.lib_files.append(arena, .{ .name = value[0..eq], .path = value[eq + 1 ..] });
             } else {
                 const eq = std.mem.indexOfScalar(u8, value, '=') orelse
                     fatal("'{s}' expects <path>=<value>, found '{s}'", .{ arg, value });
@@ -160,7 +195,7 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Options {
             options.path = arg;
         }
     }
-    if (options.path.len == 0) fatal("usage: sdn {t} [options] <file>", .{options.command});
+    if (options.path.len == 0 and options.command != .lsp) fatal("usage: sdn {t} [options] <file>", .{options.command});
     return options;
 }
 
@@ -174,6 +209,25 @@ fn buildLibraries(
     if (!options.no_std) {
         const std_lib = try libs.add(arena, "std", "");
         std_lib.* = try sdn.createStdLibrary(arena, .{ .environ = environ });
+    }
+    const types_lib = try libs.add(arena, "types", "");
+    types_lib.* = try sdn.createTypesLibrary(arena);
+    const lib_state = try arena.create(sdn.libfile.Lib);
+    lib_state.* = .{ .io = io };
+    const lib_lib = try libs.add(arena, "lib", "");
+    lib_lib.* = try lib_state.library(arena);
+
+    // Library files may use the libraries loaded before them.
+    for (options.lib_files.items) |file| {
+        const source = Io.Dir.cwd().readFileAllocOptions(io, file.path, arena, .unlimited, .of(u8), 0) catch |err|
+            fatal("cannot read library '{s}': {t}", .{ file.path, err });
+        var message: []const u8 = "";
+        const loaded = sdn.libfile.load(arena, source, file.path, try libs.named(arena), &message) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidLibrary => fatal("{s}", .{message}),
+        };
+        const slot = try libs.add(arena, file.name, loaded.doc);
+        slot.* = loaded.*;
     }
     for (options.overrides.items) |override| {
         const result = switch (override.kind) {
@@ -198,15 +252,42 @@ fn buildLibraries(
     return libs.named(arena);
 }
 
-/// Parses, resolves and evaluates an SDN file. Prints all errors and
-/// returns null if there were any.
+/// Libraries and schema for evaluating documents.
+const Setup = struct {
+    libraries: []const sdn.Library.Named,
+    /// From `--schema`.
+    schema: ?*const sdn.Type,
+    /// For `use std.schema{ ... }`.
+    loader: sdn.SchemaLoader,
+};
+
+fn buildSetup(arena: std.mem.Allocator, io: Io, environ: *const std.process.Environ.Map, options: Options) !Setup {
+    const libraries = try buildLibraries(arena, io, environ, options);
+    const file_loader = try arena.create(sdn.schema.FileLoader);
+    file_loader.* = .{ .io = io, .libraries = libraries };
+    var schema: ?*const sdn.Type = null;
+    if (options.schema) |path| {
+        const source = Io.Dir.cwd().readFileAllocOptions(io, path, arena, .unlimited, .of(u8), 0) catch |err|
+            fatal("cannot read schema '{s}': {t}", .{ path, err });
+        var message: []const u8 = "";
+        schema = sdn.schema.load(arena, source, path, libraries, &message) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidSchema => fatal("{s}", .{message}),
+        };
+    }
+    return .{ .libraries = libraries, .schema = schema, .loader = file_loader.loader() };
+}
+
+/// Parses, resolves, evaluates and (with a schema) checks an SDN file.
+/// Prints all errors and returns null if there were any.
 fn evaluateSdn(
     arena: std.mem.Allocator,
     err_out: *Io.Writer,
     path: []const u8,
     source: [:0]const u8,
-    libraries: []const sdn.Library.Named,
+    setup: Setup,
 ) !?sdn.Value {
+    const libraries = setup.libraries;
     const tree = try arena.create(sdn.Ast);
     tree.* = try sdn.Ast.parse(arena, source);
     var diagnostics: Diagnostics = .{ .w = err_out, .tree = tree, .path = path };
@@ -219,10 +300,21 @@ fn evaluateSdn(
     for (sema.errors) |err| try diagnostics.report(err, sdn.Sema.renderError, sema.*);
     if (diagnostics.count != 0) return null;
 
-    const result = try sdn.Eval.evaluate(arena, tree, sema, .{ .libraries = libraries });
+    const result = try sdn.Eval.evaluate(arena, tree, sema, .{
+        .libraries = libraries,
+        .base_dir = std.fs.path.dirname(path) orelse ".",
+        .schema_loader = &setup.loader,
+        .schema_set = setup.schema != null,
+    });
     for (result.errors) |err| try diagnostics.report(err, renderMessage, {});
     if (diagnostics.count != 0) return null;
-    return result.value;
+
+    const schema = setup.schema orelse sdn.schema.fromDirectives(tree, result) orelse return result.value;
+    var issues: std.ArrayList(sdn.schema.Issue) = .empty;
+    const checked = try sdn.schema.check(arena, result.value, schema, &issues);
+    for (issues.items) |issue| try diagnostics.reportIssue(issue);
+    if (diagnostics.count != 0) return null;
+    return checked;
 }
 
 fn renderMessage(_: void, err: sdn.Eval.Error, w: *Io.Writer) Io.Writer.Error!void {
@@ -244,7 +336,7 @@ fn convertFile(
 
     var report: sdn.convert.Report = .{ .arena = arena };
     const value = switch (from) {
-        .sdn => try evaluateSdn(arena, err_out, options.path, source, try buildLibraries(arena, io, environ, options)) orelse
+        .sdn => try evaluateSdn(arena, err_out, options.path, source, try buildSetup(arena, io, environ, options)) orelse
             exit(out, err_out),
         .json => sdn.convert.parseJson(source, &report),
         .zon => sdn.convert.parseZon(source, &report),
@@ -289,6 +381,30 @@ const Diagnostics = struct {
     tree: *const sdn.Ast,
     path: []const u8,
     count: usize = 0,
+
+    /// A schema problem, at the field it is about.
+    fn reportIssue(d: *Diagnostics, issue: sdn.schema.Issue) !void {
+        d.count += 1;
+        const token = d.tree.locatePath(issue.path) orelse {
+            try d.w.print("{s}: error: ", .{d.path});
+            try writeIssue(d.w, issue);
+            return;
+        };
+        const loc = d.tree.tokenLocation(token);
+        try d.w.print("{s}:{d}:{d}: error: ", .{ d.path, loc.line + 1, loc.column + 1 });
+        try writeIssue(d.w, issue);
+        try d.w.print("{s}\n", .{d.tree.source[loc.line_start..loc.line_end]});
+        try d.w.splatByteAll(' ', loc.column);
+        try d.w.writeAll("^\n");
+    }
+
+    fn writeIssue(w: *Io.Writer, issue: sdn.schema.Issue) !void {
+        if (issue.path.len != 0) {
+            try sdn.Ast.formatPath(issue.path, w);
+            try w.writeAll(": ");
+        }
+        try w.print("{s}\n", .{issue.message});
+    }
 
     fn report(d: *Diagnostics, err: anytype, render: anytype, context: anytype) !void {
         d.count += 1;

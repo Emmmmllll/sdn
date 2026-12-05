@@ -365,6 +365,10 @@ const Renderer = struct {
     fn objectItem(r: *Renderer, item: Node.Index, depth: usize) RenderError!void {
         const main = r.mainToken(item);
         const value = r.data(item).lhs;
+        if (r.tag(item) == .use_directive) {
+            try r.write("use ");
+            return r.expr(value, depth);
+        }
         if (r.tag(item) == .use) {
             try r.write("use ");
             try r.writeToken(main + 1);
@@ -428,7 +432,7 @@ const Renderer = struct {
         const main = r.mainToken(node);
         const d = r.data(node);
         switch (r.tag(node)) {
-            .root, .root_list, .field, .use, .switch_prong, .multiline_string_line, .string_text, .string_ref => unreachable,
+            .root, .root_list, .field, .use, .use_directive, .switch_prong, .multiline_string_line, .string_text, .string_ref => unreachable,
             .number_literal, .identifier, .bool_literal, .null_literal => try r.writeToken(main),
             .unit_literal => {
                 try r.writeToken(main);
@@ -605,6 +609,7 @@ test "objects collapse without a trailing comma" {
 test "root items" {
     try testFormat("a: 1, b: 2", "a: 1\nb: 2\n");
     try testFormat("use std\nuse m:std.math\nuse u{x:1}", "use std\nuse m: std.math\nuse u{ x: 1 }\n");
+    try testFormat("use std.schema{file:\"s.sdn\"},a:1", "use std.schema{ file: \"s.sdn\" }\na: 1\n");
     // Single blank lines are kept, more are collapsed.
     try testFormat("a: 1\n\n\n\nb: 2\nc: 3", "a: 1\n\nb: 2\nc: 3\n");
     try testFormat("", "");

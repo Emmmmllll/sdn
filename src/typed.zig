@@ -141,7 +141,8 @@ pub fn eval(comptime T: type, gpa: Allocator, source: [:0]const u8, options: Opt
         return error.InvalidDocument;
     }
 
-    const result = try Eval.evaluate(w, tree, sema, .{ .libraries = libraries.items });
+    // `T` is the schema, so `use std.schema{ ... }` is not allowed.
+    const result = try Eval.evaluate(w, tree, sema, .{ .libraries = libraries.items, .schema_set = true });
     if (result.errors.len != 0) {
         if (diag) |d| for (result.errors) |err| try d.add(tree, err.token, "{s}", .{err.message});
         return error.InvalidDocument;
@@ -174,72 +175,32 @@ const Converter = struct {
     ignore_unknown_fields: bool,
     path: std.ArrayList(Segment) = .empty,
 
-    const Segment = union(enum) {
-        field: []const u8,
-        index: usize,
-    };
+    const Segment = Ast.PathSegment;
 
     const ConvertError = Error;
 
     fn fail(c: *Converter, comptime fmt: []const u8, args: anytype) ConvertError {
         if (c.diagnostics) |d| {
-            var path: std.ArrayList(u8) = .empty;
-            for (c.path.items) |segment| switch (segment) {
-                .field => |name| {
-                    if (path.items.len != 0) try path.append(c.work, '.');
-                    try path.appendSlice(c.work, name);
-                },
-                .index => |i| try path.print(c.work, "[{d}]", .{i}),
-            };
+            var path: std.Io.Writer.Allocating = .init(c.work);
+            Ast.formatPath(c.path.items, &path.writer) catch return error.OutOfMemory;
             const message = try std.fmt.allocPrint(c.work, fmt, args);
-            if (path.items.len == 0) {
+            if (path.written().len == 0) {
                 try d.add(c.tree, c.locate(), "{s}", .{message});
             } else {
-                try d.add(c.tree, c.locate(), "{s}: {s}", .{ path.items, message });
+                try d.add(c.tree, c.locate(), "{s}: {s}", .{ path.written(), message });
             }
         }
         return error.InvalidDocument;
     }
 
-    /// The name token of the innermost field on the current path that is
-    /// written literally in the document.
     fn locate(c: *const Converter) ?Ast.TokenIndex {
         const tree = c.tree orelse return null;
-        const tags = tree.nodes.items(.tag);
-        const datas = tree.nodes.items(.data);
-        var found: ?Ast.TokenIndex = null;
-        var node: Ast.Node.Index = if (tags[0] == .root_list) datas[0].lhs else 0;
-        for (c.path.items) |segment| {
-            if (node == 0 and tags[0] == .root_list) return found;
-            switch (segment) {
-                .field => |name| {
-                    const items = switch (tags[node]) {
-                        .root => tree.rootItems(),
-                        .object => tree.containerItems(node),
-                        else => return found,
-                    };
-                    for (items) |item| {
-                        if (tags[item] == .field and std.mem.eql(u8, tree.identifierName(tree.nodes.items(.main_token)[item]), name)) {
-                            found = tree.nodes.items(.main_token)[item];
-                            node = datas[item].lhs;
-                            break;
-                        }
-                    } else return found;
-                },
-                .index => |i| {
-                    if (tags[node] != .list) return found;
-                    const elements = tree.containerItems(node);
-                    if (i >= elements.len) return found;
-                    node = elements[i];
-                    found = tree.firstToken(node);
-                },
-            }
-        }
-        return found;
+        return tree.locatePath(c.path.items);
     }
 
     fn convert(c: *Converter, comptime T: type, raw: Value) ConvertError!T {
         const value = raw.resolved();
+        if (value == .unknown) return c.fail("the value is only known when the program runs (a library function without `run`)", .{});
         if (T == Value) return c.dupeValue(value);
         if (T == Value.Quantity) {
             if (value != .quantity) return c.mismatch("a quantity", value);
@@ -673,6 +634,10 @@ test "libraries" {
     defer diag.deinit();
     try testing.expectError(error.InvalidDocument, eval(struct { v: u8 }, testing.allocator, "use std, v: 1", .{ .add_std = false, .diagnostics = &diag }));
     try testing.expectEqualStrings("unknown library 'std'", diag.messages.items[0].text);
+}
+
+test "a document can't choose its own schema" {
+    try expectEvalError(struct { a: u8 }, "use std.schema{ file: \"x.sdn\" }\na: 1", "1:5: the program reading this document already sets a schema\n");
 }
 
 test "list documents" {

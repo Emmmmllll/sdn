@@ -138,6 +138,9 @@ pub const Node = struct {
         /// `use name`, `use name: value`, `use name{ ... }`.
         /// main_token is `use`, the name is main_token + 1. `lhs` is the value or 0.
         use,
+        /// `use a.b{ ... }`: a `use` that binds no name, evaluated for its
+        /// effect (e.g. `use std.schema{ file: "..." }`). `lhs` is the expression.
+        use_directive,
         /// `{ items }`. `lhs` is a `Container` in extra_data.
         object,
         /// `[ elements ]`. `lhs` is a `Container` in extra_data.
@@ -268,6 +271,74 @@ pub fn rootItems(tree: Ast) []const Node.Index {
     return tree.extraRange(data.lhs, data.rhs);
 }
 
+/// A step in a path to a value: a field name or a list index.
+pub const PathSegment = union(enum) {
+    field: []const u8,
+    index: usize,
+};
+
+/// The token in the document that best matches `path`: the name of the
+/// innermost field on the path that is written literally, or the first
+/// token of a list element. Null if not even the first step is found.
+pub fn locatePath(tree: *const Ast, path: []const PathSegment) ?TokenIndex {
+    const tags = tree.nodes.items(.tag);
+    const datas = tree.nodes.items(.data);
+    const main_tokens = tree.nodes.items(.main_token);
+    var found: ?TokenIndex = null;
+    var node: Node.Index = if (tags[0] == .root_list) datas[0].lhs else 0;
+    for (path) |segment| {
+        if (node == 0 and tags[0] == .root_list) return found;
+        switch (segment) {
+            .field => |name| {
+                const items = switch (tags[node]) {
+                    .root => tree.rootItems(),
+                    .object => tree.containerItems(node),
+                    else => return found,
+                };
+                for (items) |item| {
+                    if (tags[item] == .field and std.mem.eql(u8, tree.identifierName(main_tokens[item]), name)) {
+                        found = main_tokens[item];
+                        node = datas[item].lhs;
+                        break;
+                    }
+                } else return found;
+            },
+            .index => |i| {
+                if (tags[node] != .list) return found;
+                const elements = tree.containerItems(node);
+                if (i >= elements.len) return found;
+                node = elements[i];
+                found = tree.firstToken(node);
+            },
+        }
+    }
+    return found;
+}
+
+/// Writes a path like `a.b[2]`.
+pub fn formatPath(path: []const PathSegment, w: *Writer) Writer.Error!void {
+    for (path, 0..) |segment, i| switch (segment) {
+        .field => |name| {
+            if (i != 0) try w.writeByte('.');
+            try w.writeAll(name);
+        },
+        .index => |index| try w.print("[{d}]", .{index}),
+    };
+}
+
+/// The text of the `///` comments before a field or `use`, without the
+/// slashes, one line each. Empty if there are none.
+pub fn docText(tree: *const Ast, arena: Allocator, node: Node.Index) Allocator.Error![]const u8 {
+    var token = tree.firstDocComment(node) orelse return "";
+    var text: std.ArrayList(u8) = .empty;
+    while (tree.tokenTag(token) == .doc_comment) : (token += 1) {
+        if (text.items.len != 0) try text.append(arena, '\n');
+        const line = tree.tokenSlice(token)["///".len..];
+        try text.appendSlice(arena, if (line.len != 0 and line[0] == ' ') line[1..] else line);
+    }
+    return text.items;
+}
+
 /// The first of the `///` tokens directly before a field or `use`, if any.
 /// The doc comments run from there up to `firstToken(node)`.
 pub fn firstDocComment(tree: Ast, node: Node.Index) ?TokenIndex {
@@ -312,7 +383,7 @@ pub fn children(tree: Ast, node: Node.Index) ChildIterator {
     switch (tree.nodes.items(.tag)[node]) {
         .root => it.tail = tree.extraRange(data.lhs, data.rhs),
         .root_list, .use => if (data.lhs != 0) it.push(data.lhs),
-        .field, .string_ref, .grouped_expression, .bool_not, .negation, .use_expr, .field_access => it.push(data.lhs),
+        .field, .string_ref, .grouped_expression, .bool_not, .negation, .use_expr, .field_access, .use_directive => it.push(data.lhs),
         .object, .list, .string, .multiline_string_line => it.tail = tree.containerItems(node),
         .multiline_string => {
             const lines = tree.extraData(data.lhs, Node.SubRange);
@@ -403,7 +474,7 @@ pub fn lastToken(tree: Ast, node: Node.Index) TokenIndex {
         .raw_string, .grouped_expression, .field_access => return datas[n].rhs,
         .number_literal, .string_text, .identifier, .bool_literal, .null_literal => return main_tokens[n],
         .unit_literal, .enum_literal => return main_tokens[n] + 1,
-        .bool_not, .negation, .use_expr, .string_ref => n = datas[n].lhs,
+        .bool_not, .negation, .use_expr, .string_ref, .use_directive => n = datas[n].lhs,
         .binary, .call_object, .switch_prong => n = datas[n].rhs,
         .index => return tree.lastToken(datas[n].rhs) + 1,
         .call => return tree.extraData(datas[n].rhs, Node.Call).r_paren,
@@ -536,7 +607,7 @@ fn dumpNode(tree: Ast, w: *Writer, node: Node.Index, depth: usize) Writer.Error!
     switch (tag) {
         .root => for (tree.extraRange(data.lhs, data.rhs)) |child| try tree.dumpNode(w, child, d),
         .root_list => if (data.lhs != 0) try tree.dumpNode(w, data.lhs, d),
-        .field, .grouped_expression, .bool_not, .negation, .use_expr, .field_access, .string_ref => {
+        .field, .grouped_expression, .bool_not, .negation, .use_expr, .field_access, .string_ref, .use_directive => {
             try tree.dumpNode(w, data.lhs, d);
         },
         .use => if (data.lhs != 0) try tree.dumpNode(w, data.lhs, d),

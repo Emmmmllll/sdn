@@ -7,6 +7,8 @@ pub const Sema = @import("Sema.zig");
 pub const Eval = @import("Eval.zig");
 pub const convert = @import("convert.zig");
 pub const render = @import("render.zig");
+/// Editor features for the language server.
+pub const ide = @import("ide.zig");
 pub const overrides = @import("overrides.zig");
 
 /// Reading SDN into Zig types, see `typed.zig`.
@@ -23,6 +25,12 @@ pub const Function = @import("Value.zig").Function;
 pub const CallContext = @import("Value.zig").Context;
 pub const stdlib = @import("stdlib.zig");
 pub const createStdLibrary = stdlib.createStdLibrary;
+pub const schema = @import("schema.zig");
+pub const Type = @import("Value.zig").Type;
+pub const SchemaLoader = @import("Value.zig").SchemaLoader;
+pub const createTypesLibrary = schema.createTypesLibrary;
+/// Library files written in SDN (`use lib`).
+pub const libfile = @import("libfile.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

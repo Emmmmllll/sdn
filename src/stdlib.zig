@@ -34,6 +34,11 @@ pub fn createStdLibrary(gpa: Allocator, config: Config) Allocator.Error!Library 
         try units.put(gpa, unit.name, .{ .unit = unit }, "A unit of length.");
     }
 
+    try lib.put(gpa, "schema", .{ .function = &schema_fn },
+        \\`use std.schema{ file: "schema.sdn" }` checks this document against a schema file.
+        \\Only allowed if the program reading the document doesn't set a schema itself.
+    );
+
     const os = try lib.addLibrary(gpa, "os", "The operating system the program runs on.");
     try os.put(gpa, "current", .{ .enum_literal = @tagName(builtin.os.tag) }, "The current OS, e.g. `.linux` or `.windows`.");
     if (config.environ) |environ| {
@@ -47,19 +52,34 @@ pub fn createStdLibrary(gpa: Allocator, config: Config) Allocator.Error!Library 
 }
 
 const length_units = [_]Unit{
-    .{ .name = "mm", .dimension = "length" },
-    .{ .name = "cm", .dimension = "length" },
-    .{ .name = "m", .dimension = "length" },
-    .{ .name = "in", .dimension = "length" },
-    .{ .name = "pt", .dimension = "length" },
-    .{ .name = "px", .dimension = "length" },
+    .{ .name = "mm", .dimension = "length", .factor = 0.001 },
+    .{ .name = "cm", .dimension = "length", .factor = 0.01 },
+    .{ .name = "m", .dimension = "length", .factor = 1 },
+    .{ .name = "in", .dimension = "length", .factor = 0.0254 },
+    .{ .name = "pt", .dimension = "length", .factor = 0.0254 / 72.0 },
+    // CSS pixels: 96 per inch.
+    .{ .name = "px", .dimension = "length", .factor = 0.0254 / 96.0 },
 };
 
+const schema_fn: value_types.Function = .{ .call = schemaFile };
 const pow_fn: value_types.Function = .{ .call = pow };
 const sqrt_fn: value_types.Function = .{ .call = sqrt };
 const abs_fn: value_types.Function = .{ .call = abs };
 const min_fn: value_types.Function = .{ .call = min };
 const max_fn: value_types.Function = .{ .call = max };
+
+fn schemaFile(ctx: *Context, args: []const Value) Error!Value {
+    try ctx.expectArgs(args, 1);
+    const file = for (switch (args[0]) {
+        .object => |fields| fields,
+        else => return ctx.fail("expected {{ file: \"...\" }}, found {s}", .{args[0].kindName()}),
+    }) |f| {
+        if (std.mem.eql(u8, f.name, "file")) break try ctx.string(f.value);
+    } else return ctx.fail("missing field 'file'", .{});
+    if (ctx.schema_set) return ctx.fail("the program reading this document already sets a schema", .{});
+    const loader = ctx.schema_loader orelse return ctx.fail("std.schema needs a program that can load files", .{});
+    return .{ .type = try loader.load(loader.context, ctx, file) };
+}
 
 fn pow(ctx: *Context, args: []const Value) Error!Value {
     try ctx.expectArgs(args, 2);

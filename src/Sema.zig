@@ -81,6 +81,9 @@ pub fn analyze(gpa: Allocator, tree: *const Ast, options: Options) Allocator.Err
     @memset(a.targets, .none);
     @memset(a.resolve_state, .unvisited);
     @memset(a.statics, .unvisited);
+    // Nodes from failed parse attempts are not reachable from the root;
+    // they keep this marker and are skipped.
+    @memset(a.container_of, unreached);
 
     try a.collect(0, 0);
     try a.checkRootCollisions();
@@ -88,6 +91,7 @@ pub fn analyze(gpa: Allocator, tree: *const Ast, options: Options) Allocator.Err
     const tags = tree.nodes.items(.tag);
     for (tags, 0..) |tag, i| {
         const node: Node.Index = @intCast(i);
+        if (a.container_of[node] == unreached) continue;
         switch (tag) {
             .identifier, .field_access, .unit_literal => _ = try a.resolve(node),
             // `use name` without a value imports a library.
@@ -132,6 +136,8 @@ pub fn renderError(sema: Sema, err: Error, w: *Writer) Writer.Error!void {
 // ---------------------------------------------------------------------------
 
 const State = enum { unvisited, in_progress, done };
+
+const unreached = std.math.maxInt(Node.Index);
 
 /// What is statically known about the value of an expression.
 const Static = union(enum) {
@@ -221,11 +227,14 @@ const Analyzer = struct {
                 inner = node;
                 try a.buildScope(node, a.tree.containerItems(node));
             },
-            .use_expr => {
-                // Find the first identifier of the path.
+            .use_expr, .use_directive => {
+                // Find the first identifier of the path; it may name a library.
                 var start = a.data(node).lhs;
-                while (a.tree.nodes.items(.tag)[start] == .field_access) start = a.data(start).lhs;
-                a.library_fallback.set(start);
+                while (true) switch (a.tree.nodes.items(.tag)[start]) {
+                    .field_access, .call, .call_object, .index => start = a.data(start).lhs,
+                    else => break,
+                };
+                if (a.tree.nodes.items(.tag)[start] == .identifier) a.library_fallback.set(start);
             },
             else => {},
         }
@@ -241,6 +250,8 @@ const Analyzer = struct {
             scope.uses.deinit(a.gpa);
         }
         for (items) |item| {
+            // Directives bind no name.
+            if (a.tree.nodes.items(.tag)[item] == .use_directive) continue;
             const is_use = a.tree.nodes.items(.tag)[item] == .use;
             const name_token = if (is_use) a.mainToken(item) + 1 else a.mainToken(item);
             const map = if (is_use) &scope.uses else &scope.fields;
@@ -560,6 +571,21 @@ test "cycles are left to the evaluator" {
 test "list documents" {
     try testErrors("[ { use x: 1, y: x }, 2 ]", &.{});
     try testErrors("[ x ]", &.{.unknown_name});
+}
+
+test "every prefix of the showcase file analyzes without crashing" {
+    // Incomplete documents leave nodes from failed parse attempts behind.
+    const gpa = testing.allocator;
+    var lib = try stdlib.createStdLibrary(gpa, .{});
+    defer lib.deinit(gpa);
+    const source = @embedFile("test.sdn");
+    for (0..source.len + 1) |len| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const prefix = try arena.allocator().dupeSentinel(u8, source[0..len], 0);
+        var tree = try Ast.parse(arena.allocator(), prefix);
+        _ = try analyze(arena.allocator(), &tree, .{ .libraries = &.{.{ .name = "std", .library = &lib }} });
+    }
 }
 
 test "showcase file resolves with a host-extended std" {

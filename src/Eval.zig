@@ -4,7 +4,8 @@
 //! first needed and the result is kept, so fields can reference fields that
 //! come later. A binding that needs itself is reported as a cycle.
 //!
-//! Requires a `Sema` result without errors.
+//! Expects a tree without syntax errors. Names that `Sema` could not
+//! resolve fail when they are evaluated.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -14,6 +15,7 @@ const TokenIndex = Ast.TokenIndex;
 const Token = @import("Tokenizer.zig").Token;
 const Sema = @import("Sema.zig");
 const Library = @import("Library.zig");
+const schema = @import("schema.zig");
 const value_types = @import("Value.zig");
 const Value = value_types.Value;
 
@@ -27,20 +29,36 @@ pub const Result = struct {
     /// document. Only meaningful when `errors` is empty.
     value: Value,
     errors: []const Error,
+    /// The state of every `field` and `use` node, indexed by node.
+    slots: []const Slot,
+
+    /// The value of a `field` or `use` node, if it was evaluated successfully.
+    pub fn declValue(result: Result, decl: Node.Index) ?Value {
+        return switch (result.slots[decl]) {
+            .done => |value| value,
+            else => null,
+        };
+    }
 };
 
 pub const Options = struct {
     libraries: []const Library.Named = &.{},
+    /// The directory of the document, for relative paths (`std.schema`).
+    base_dir: ?[]const u8 = null,
+    /// Loads schema files for `use std.schema{ file: ... }`.
+    schema_loader: ?*const value_types.SchemaLoader = null,
+    /// The program sets the schema itself; `std.schema` is then an error.
+    schema_set: bool = false,
 };
 
 /// Evaluates the whole document. Values and messages are allocated in `arena`.
 pub fn evaluate(arena: Allocator, tree: *const Ast, sema: *const Sema, options: Options) Allocator.Error!Result {
-    std.debug.assert(sema.errors.len == 0);
     var e: Evaluator = .{
         .arena = arena,
         .tree = tree,
         .sema = sema,
         .libraries = options.libraries,
+        .options = options,
         .slots = try arena.alloc(Slot, tree.nodes.len),
     };
     @memset(e.slots, .unvisited);
@@ -49,20 +67,21 @@ pub fn evaluate(arena: Allocator, tree: *const Ast, sema: *const Sema, options: 
         error.OutOfMemory => return error.OutOfMemory,
         error.EvalFailed => Value.null,
     };
-    // Unused `use` bindings are evaluated too, so their errors show up.
+    // Unused `use` bindings and `use` directives are evaluated too, so their
+    // errors show up.
     for (tree.nodes.items(.tag), 0..) |tag, i| {
-        if (tag != .use) continue;
+        if (tag != .use and tag != .use_directive) continue;
         _ = e.evalDecl(@intCast(i)) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.EvalFailed => {},
         };
     }
-    return .{ .value = value, .errors = e.errors.items };
+    return .{ .value = value, .errors = e.errors.items, .slots = e.slots };
 }
 
 const EvalError = error{ EvalFailed, OutOfMemory };
 
-const Slot = union(enum) {
+pub const Slot = union(enum) {
     unvisited,
     in_progress,
     done: Value,
@@ -74,7 +93,8 @@ const Evaluator = struct {
     tree: *const Ast,
     sema: *const Sema,
     libraries: []const Library.Named,
-    /// Memoized values of `field` and `use` nodes.
+    options: Options,
+    /// Memoized values of `field`, `use` and `use_directive` nodes.
     slots: []Slot,
     errors: std.ArrayList(Error) = .empty,
 
@@ -112,8 +132,11 @@ const Evaluator = struct {
 
     /// The value of a `field` or `use` node.
     fn evalDecl(e: *Evaluator, decl: Node.Index) EvalError!Value {
-        const is_use = e.tag(decl) == .use;
-        const name_token = if (is_use) e.mainToken(decl) + 1 else e.mainToken(decl);
+        const name_token = switch (e.tag(decl)) {
+            .use => e.mainToken(decl) + 1,
+            // A directive has no name; messages point at `use`.
+            else => e.mainToken(decl),
+        };
         switch (e.slots[decl]) {
             .done => |value| return value,
             .failed => return error.EvalFailed,
@@ -145,7 +168,7 @@ const Evaluator = struct {
         var fields: std.ArrayList(Value.Field) = .empty;
         var failed = false;
         for (items) |item| {
-            if (e.tag(item) == .use) continue;
+            if (e.tag(item) != .field) continue;
             const value = e.evalDecl(item) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.EvalFailed => {
@@ -153,7 +176,11 @@ const Evaluator = struct {
                     continue;
                 },
             };
-            try fields.append(e.arena, .{ .name = e.nameOf(e.mainToken(item)), .value = value });
+            try fields.append(e.arena, .{
+                .name = e.nameOf(e.mainToken(item)),
+                .value = value,
+                .doc = try e.tree.docText(e.arena, item),
+            });
         }
         if (failed) return error.EvalFailed;
         return .{ .object = fields.items };
@@ -180,7 +207,7 @@ const Evaluator = struct {
         const main_token = e.mainToken(node);
         const d = e.data(node);
         switch (e.tag(node)) {
-            .root, .root_list, .field, .use, .switch_prong, .multiline_string_line, .string_text, .string_ref => unreachable,
+            .root, .root_list, .field, .use, .use_directive, .switch_prong, .multiline_string_line, .string_text, .string_ref => unreachable,
 
             .number_literal => return switch (try e.parseNumber(main_token)) {
                 .int => |i| .{ .int = i },
@@ -237,6 +264,7 @@ const Evaluator = struct {
             },
             .bool_not => {
                 const operand = try e.evalValue(d.lhs);
+                if (operand == .unknown) return unknown;
                 if (operand != .bool) return e.fail(main_token, "'!' needs a bool, found {s}", .{operand.kindName()});
                 return .{ .bool = !operand.bool };
             },
@@ -258,6 +286,7 @@ const Evaluator = struct {
             .index => {
                 const base = try e.evalValue(d.lhs);
                 const index = try e.evalValue(d.rhs);
+                if (base == .unknown or index == .unknown) return unknown;
                 if (base != .list) return e.fail(main_token, "cannot index {s}", .{base.kindName()});
                 if (index != .int) return e.fail(main_token, "index must be an integer, found {s}", .{index.kindName()});
                 if (index.int < 0 or index.int >= base.list.len) {
@@ -268,12 +297,14 @@ const Evaluator = struct {
             .if_expr => {
                 const branches = e.tree.extraData(d.rhs, Node.If);
                 const cond = try e.evalValue(d.lhs);
+                if (cond == .unknown) return unknown;
                 if (cond != .bool) return e.fail(main_token, "'if' needs a bool, found {s}", .{cond.kindName()});
                 return e.evalExpr(if (cond.bool) branches.then_expr else branches.else_expr);
             },
             .switch_expr => {
                 const sw = e.tree.extraData(d.rhs, Node.Switch);
                 const subject = try e.evalValue(d.lhs);
+                if (subject == .unknown) return unknown;
                 var else_value: ?Node.Index = null;
                 for (e.tree.extraRange(sw.prongs_start, sw.prongs_end)) |prong| {
                     const prong_data = e.data(prong);
@@ -295,6 +326,13 @@ const Evaluator = struct {
     fn member(e: *Evaluator, base: Value, name_token: TokenIndex) EvalError!Value {
         const name = e.nameOf(name_token);
         switch (base) {
+            .unknown => |t| {
+                // A field of a struct type has a known type.
+                if (t.kind == .@"struct") for (t.kind.@"struct") |f| {
+                    if (std.mem.eql(u8, f.name, name)) return .{ .unknown = f.type };
+                };
+                return unknown;
+            },
             .object => |fields| for (fields) |field| {
                 if (std.mem.eql(u8, field.name, name)) return field.value;
             },
@@ -310,14 +348,31 @@ const Evaluator = struct {
 
     fn callFunction(e: *Evaluator, node: Node.Index, callee: Value, args: []const Value) EvalError!Value {
         const token = e.tree.firstToken(node);
+        if (callee == .unknown) return unknown;
         // `.init(...)` waits for the target type to find `init`.
         if (callee == .enum_literal) {
             const call = try e.arena.create(Value.DeclCall);
             call.* = .{ .name = callee.enum_literal, .args = args };
             return .{ .decl_call = call };
         }
+        var ctx: value_types.Context = .{
+            .arena = e.arena,
+            .base_dir = e.options.base_dir,
+            .schema_loader = e.options.schema_loader,
+            .schema_set = e.options.schema_set,
+        };
+        // Calling a type refines it: `types.int{ min: 1 }`.
+        if (callee == .type) {
+            return schema.refine(&ctx, callee.type, args) catch |err| switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.CallFailed => e.fail(token, "{s}", .{ctx.message orelse "invalid type options"}),
+            };
+        }
         if (callee != .function) return e.fail(token, "cannot call {s}", .{callee.kindName()});
-        var ctx: value_types.Context = .{ .arena = e.arena, .userdata = callee.function.userdata };
+        ctx.userdata = callee.function.userdata;
+        // A function without declared parameters can't do anything with
+        // values that are only known later.
+        if (callee.function.params == null) for (args) |arg| if (arg == .unknown) return unknown;
         return callee.function.call(&ctx, args) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.CallFailed => e.fail(token, "{s}", .{ctx.message orelse "call failed"}),
@@ -343,6 +398,7 @@ const Evaluator = struct {
 
     fn negate(e: *Evaluator, value: Value, token: TokenIndex) EvalError!Value {
         return switch (value) {
+            .unknown => value,
             .int => |i| if (i == std.math.minInt(i64)) e.fail(token, "negation overflows", .{}) else .{ .int = -i },
             .float => |f| .{ .float = -f },
             .quantity => |q| .{ .quantity = .{ .number = asNumber(try e.negate(numberValue(q.number), token)).?, .unit = q.unit } },
@@ -355,6 +411,11 @@ const Evaluator = struct {
         const op_token = e.mainToken(node);
         const op = e.tree.tokenTag(op_token);
         const lhs = try e.evalValue(d.lhs);
+        if (lhs == .unknown) {
+            // Still evaluate the right side for its errors.
+            _ = try e.evalValue(d.rhs);
+            return unknown;
+        }
         switch (op) {
             .keyword_orelse => return if (lhs == .null) e.evalExpr(d.rhs) else lhs,
             .keyword_and, .keyword_or => {
@@ -369,6 +430,7 @@ const Evaluator = struct {
         }
 
         const rhs = try e.evalValue(d.rhs);
+        if (rhs == .unknown) return unknown;
         switch (op) {
             .equal_equal => return .{ .bool = eql(lhs, rhs) },
             .bang_equal => return .{ .bool = !eql(lhs, rhs) },
@@ -387,7 +449,8 @@ const Evaluator = struct {
         }
     }
 
-    fn compare(e: *Evaluator, lhs: Value, rhs: Value, token: TokenIndex) EvalError!std.math.Order {
+    fn compare(e: *Evaluator, lhs: Value, rhs_raw: Value, token: TokenIndex) EvalError!std.math.Order {
+        const rhs = inUnitOf(lhs, rhs_raw);
         if (asNumber(lhs)) |a| if (asNumber(rhs)) |b| return orderNumbers(a, b);
         if (lhs == .quantity and rhs == .quantity and lhs.quantity.unit == rhs.quantity.unit) {
             return orderNumbers(lhs.quantity.number, rhs.quantity.number);
@@ -395,7 +458,8 @@ const Evaluator = struct {
         return e.fail(token, "cannot compare {s} and {s}", .{ lhs.kindName(), rhs.kindName() });
     }
 
-    fn arithmetic(e: *Evaluator, op: Token.Tag, lhs: Value, rhs: Value, token: TokenIndex) EvalError!Value {
+    fn arithmetic(e: *Evaluator, op: Token.Tag, lhs: Value, rhs_raw: Value, token: TokenIndex) EvalError!Value {
+        const rhs = inUnitOf(lhs, rhs_raw);
         if (asNumber(lhs)) |a| if (asNumber(rhs)) |b| return numberValue(try e.numberOp(op, a, b, token));
 
         // Quantities: same unit for + - and division of two quantities,
@@ -457,6 +521,7 @@ const Evaluator = struct {
     /// (joined with newlines).
     fn evalString(e: *Evaluator, nodes: []const Node.Index) EvalError!Value {
         var text: std.ArrayList(u8) = .empty;
+        var is_unknown = false;
         for (nodes, 0..) |node, i| {
             if (i != 0) try text.append(e.arena, '\n');
             for (e.tree.containerItems(node)) |part| {
@@ -464,12 +529,17 @@ const Evaluator = struct {
                     .string_text => try decodeEscapes(e.arena, &text, e.slice(e.mainToken(part))),
                     .string_ref => {
                         const value = try e.evalValue(e.data(part).lhs);
+                        if (value == .unknown) {
+                            is_unknown = true;
+                            continue;
+                        }
                         try e.formatInto(&text, value, e.mainToken(part));
                     },
                     else => unreachable,
                 }
             }
         }
+        if (is_unknown) return .{ .unknown = schema.string_type };
         return .{ .string = text.items };
     }
 
@@ -481,6 +551,17 @@ const Evaluator = struct {
         }
     }
 };
+
+/// A value about which nothing is known yet.
+const unknown: Value = .{ .unknown = schema.any_type };
+
+/// `rhs` converted into the unit of `lhs` if both are quantities of the
+/// same dimension with factors; otherwise `rhs` unchanged.
+fn inUnitOf(lhs: Value, rhs: Value) Value {
+    if (lhs != .quantity or rhs != .quantity or lhs.quantity.unit == rhs.quantity.unit) return rhs;
+    const converted = value_types.Unit.convert(toFloat(rhs.quantity.number), rhs.quantity.unit, lhs.quantity.unit) orelse return rhs;
+    return .{ .quantity = .{ .number = .{ .float = converted }, .unit = lhs.quantity.unit } };
+}
 
 /// Formats numbers, bools, enum literals and quantities as text.
 pub fn fmtScalar(value: Value) std.fmt.Alt(Value, formatScalar) {
@@ -584,6 +665,8 @@ pub fn eql(a_raw: Value, b_raw: Value) bool {
             return true;
         },
         .function => |x| x == b.function,
+        .unknown => false,
+        .type => |x| x == b.type,
         .decl_call => |x| {
             if (!std.mem.eql(u8, x.name, b.decl_call.name) or x.args.len != b.decl_call.args.len) return false;
             for (x.args, b.decl_call.args) |p, q| if (!eql(p, q)) return false;
@@ -679,7 +762,10 @@ test "quantities" {
     try testEval("use std, use pt: std.units.pt, a: 2 * 3pt + 1pt, b: 12pt / 4pt, c: -2pt, d: 3pt > 2pt",
         \\{"a":{"value":7,"unit":"pt"},"b":3,"c":{"value":-2,"unit":"pt"},"d":true}
     );
-    try testEvalError("use std, use pt: std.units.pt, use cm: std.units.cm, a: 1pt + 1cm", "cannot apply '+' to quantities in 'pt' and 'cm'");
+    // Units of the same dimension convert by their factor.
+    try testEval("use std, use pt: std.units.pt, use inch: std.units.in, a: 1inch > 71pt, b: 1inch < 73pt",
+        \\{"a":true,"b":true}
+    );
 }
 
 test "references and laziness" {

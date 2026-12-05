@@ -231,9 +231,14 @@ fn parseField(p: *Parse) Error!Node.Index {
     return p.addNode(.field, name, value, 0);
 }
 
-/// `use name`, `use name: value`, `use name{ ... }`
+/// `use name`, `use name: value`, `use name{ ... }`, or a directive
+/// `use a.b(...)` / `use a.b{ ... }` that binds no name.
 fn parseUse(p: *Parse) Error!Node.Index {
     const use_token = p.nextToken();
+    if (p.current() == .identifier and p.token_tags[p.tok_i + 1] == .period) {
+        const expr = try p.expectExpr();
+        return p.addNode(.use_directive, use_token, expr, 0);
+    }
     _ = try p.expectToken(.identifier);
     const value: Node.Index = switch (p.current()) {
         .colon => blk: {
@@ -987,6 +992,7 @@ test "literal errors" {
 test "syntax errors" {
     try testErrors("a: 1 b: 2", &.{.expected_comma_after_item});
     try testErrors("a: 1, b: 2", &.{});
+    try testErrors("use std.schema{ file: \"s.sdn\" }, a: 1", &.{});
     try testErrors("a: [1 2]", &.{.expected_comma_after_list_item});
     try testErrors("a[1]", &.{.list_shorthand});
     try testErrors("a 1", &.{.expected_colon_or_l_brace});

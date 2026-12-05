@@ -15,6 +15,7 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const Value = @import("Value.zig").Value;
 const Token = @import("Tokenizer.zig").Token;
+const Ast = @import("Ast.zig");
 
 pub const Format = enum { sdn, json, zon };
 
@@ -67,6 +68,14 @@ pub const WriteError = Writer.Error || Allocator.Error || error{Unsupported};
 /// Writes `value` as a document in `format`.
 pub fn write(format: Format, value: Value, w: *Writer, report: *Report) WriteError!void {
     const root = value.resolved();
+    // A value that only the program can compute means the output would be
+    // incomplete.
+    var path: std.ArrayList(Ast.PathSegment) = .empty;
+    if (try findUnknown(report.arena, root, &path)) {
+        var text: Writer.Allocating = .init(report.arena);
+        Ast.formatPath(path.items, &text.writer) catch return error.OutOfMemory;
+        return report.fail("'{s}' is only known when the program runs (a library function without `run`)", .{text.written()});
+    }
     if (skipReason(format, root)) |reason| return report.fail("the document is {s}: {s}", .{ root.kindName(), reason });
     var out: Out = .{ .format = format, .w = w, .report = report };
     if (format == .sdn) {
@@ -87,12 +96,33 @@ pub fn write(format: Format, value: Value, w: *Writer, report: *Report) WriteErr
     try w.writeByte('\n');
 }
 
+/// Whether `value` contains an unknown value; `path` leads to it.
+fn findUnknown(arena: Allocator, value: Value, path: *std.ArrayList(Ast.PathSegment)) Allocator.Error!bool {
+    switch (value.resolved()) {
+        .unknown => return true,
+        .list => |items| for (items, 0..) |item, i| {
+            try path.append(arena, .{ .index = i });
+            if (try findUnknown(arena, item, path)) return true;
+            _ = path.pop();
+        },
+        .object => |fields| for (fields) |f| {
+            try path.append(arena, .{ .field = f.name });
+            if (try findUnknown(arena, f.value, path)) return true;
+            _ = path.pop();
+        },
+        else => {},
+    }
+    return false;
+}
+
 /// Why a (resolved) value can't be written in `format`, or null if it can.
 fn skipReason(format: Format, value: Value) ?[]const u8 {
     return switch (value) {
         .function => "a function cannot be converted",
         .unit => "a unit cannot be converted",
         .decl_call => "a decl literal call needs a target type (use sdn.eval)",
+        .type => "a type cannot be converted",
+        .unknown => unreachable,
         .library => "a library without its own value cannot be converted",
         .float => |f| if (std.math.isFinite(f) or format == .zon) null else switch (format) {
             .json => "JSON has no infinity or NaN",
@@ -190,7 +220,7 @@ const Out = struct {
             },
             .list => |items| try out.writeList(items, depth),
             .object => |fields| try out.writeObject(fields, depth),
-            .function, .library, .unit, .decl_call => unreachable,
+            .function, .library, .unit, .decl_call, .type, .unknown => unreachable,
         }
     }
 
