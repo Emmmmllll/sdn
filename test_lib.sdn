@@ -6,5 +6,5 @@ use types
 screen: lib.function{
   params: [ types.struct{ name: types.string } ],
   returns: types.string,
-  run: .shell("echo", "Hi, ", .arg(0)),
+  run: [obj] => "Hi, $obj.name",
 }

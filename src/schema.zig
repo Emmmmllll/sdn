@@ -50,6 +50,7 @@ pub fn createTypesLibrary(gpa: Allocator) Allocator.Error!Library {
     try lib.put(gpa, "enum", .{ .function = &enum_fn }, "`enum(.a, .b)`: one of the enum literals.");
     try lib.put(gpa, "struct", .{ .function = &struct_fn }, "`struct{ name: T, ... }`: an object with these fields.");
     try lib.put(gpa, "union", .{ .function = &union_fn }, "`union{ a: T, b: types.void }`: an object with one of these fields, or `.b` for a field without payload.");
+    try lib.put(gpa, "function", .{ .function = &function_fn }, "`function{ params: [T, ...], returns: T }`: a function value, e.g. a lambda `[x] => x * 2`.");
     try lib.put(gpa, "map", .{ .function = &map_fn }, "`map(T)`: an object with any field names whose values are `T`.");
     try lib.put(gpa, "DataSource", .{ .type = &data_source }, data_source.doc);
     try lib.put(gpa, "Execution", .{ .type = &execution }, execution.doc);
@@ -76,6 +77,14 @@ pub const nothing = &nothing_type;
 const list_fn: value_types.Function = .{ .call = makeList, .params = &.{&type_type}, .returns = &type_type };
 const optional_fn: value_types.Function = .{ .call = makeOptional, .params = &.{&type_type}, .returns = &type_type };
 const map_fn: value_types.Function = .{ .call = makeMap, .params = &.{&type_type}, .returns = &type_type };
+const function_fn: value_types.Function = .{ .call = makeFunctionType, .params = &.{&function_options}, .returns = &type_type };
+const list_of_types: Type = .{ .kind = .{ .list = &type_type } };
+const optional_types: Type = .{ .kind = .{ .optional = &list_of_types } };
+const optional_type: Type = .{ .kind = .{ .optional = &type_type } };
+const function_options: Type = .{ .kind = .{ .@"struct" = &.{
+    .{ .name = "params", .type = &optional_types, .doc = "The parameter types. Default: not checked." },
+    .{ .name = "returns", .type = &optional_type, .doc = "The result type. Default: any value." },
+} } };
 const enum_fn: value_types.Function = .{ .call = makeEnum };
 const struct_fn: value_types.Function = .{ .call = makeStruct };
 const union_fn: value_types.Function = .{ .call = makeUnion };
@@ -109,6 +118,22 @@ fn newType(ctx: *Context, t: Type) Error!Value {
 fn makeList(ctx: *Context, args: []const Value) Error!Value {
     try ctx.expectArgs(args, 1);
     return newType(ctx, .{ .kind = .{ .list = try expectType(ctx, args[0]) } });
+}
+
+fn makeFunctionType(ctx: *Context, args: []const Value) Error!Value {
+    var f: @FieldType(Type.Kind, "function") = .{};
+    for (try expectObject(ctx, args)) |field| {
+        const v = field.value.resolved();
+        if (std.mem.eql(u8, field.name, "params")) {
+            if (v != .list) return ctx.fail("'params' must be a list of types, found {s}", .{v.kindName()});
+            const params = try ctx.arena.alloc(*const Type, v.list.len);
+            for (v.list, params) |item, *out| out.* = try expectType(ctx, item);
+            f.params = params;
+        } else if (std.mem.eql(u8, field.name, "returns")) {
+            f.returns = try expectType(ctx, v);
+        } else return ctx.fail("unknown option '{s}', expected 'params' or 'returns'", .{field.name});
+    }
+    return newType(ctx, .{ .kind = .{ .function = f } });
 }
 
 fn makeMap(ctx: *Context, args: []const Value) Error!Value {
@@ -226,6 +251,7 @@ pub fn describe(t: *const Type) []const u8 {
         .void => "no value",
         .type => "a type",
         .nothing => "nothing",
+        .function => "a function",
         .decl => "a decl literal call",
         .map => "an object",
     };
@@ -240,13 +266,24 @@ pub const data_source: Type = .{
     } } },
 };
 
+/// A part of a `.shell(...)` command: a string, a number or `.arg(n)`.
+pub const shell_part: Type = .{
+    .name = "ShellPart",
+    .kind = .{ .decl = .{
+        .options = &.{
+            .{ .name = "arg", .params = &.{&int}, .doc = "The n-th argument of the call, counting from 0. Strings are passed as they are, lists and objects as JSON." },
+        },
+        .other = &any,
+    } },
+};
+
 /// `.shell(...)` or a function value: how a declared function runs.
 pub const execution: Type = .{
     .name = "Execution",
     .doc = "How a library function runs: `.shell(\"cmd\", .arg(0), ...)` or a function value (e.g. from another library).",
     .kind = .{ .decl = .{
         .options = &.{
-            .{ .name = "shell", .params = &.{&any}, .variadic = true, .doc = "Runs a command. Parts are strings, numbers or `.arg(n)` for the n-th argument; the output is the result." },
+            .{ .name = "shell", .params = &.{&shell_part}, .variadic = true, .doc = "Runs a command. Parts are strings, numbers or `.arg(n)` for the n-th argument; the output is the result." },
         },
         .other = &any,
     } },
@@ -466,6 +503,13 @@ const Checker = struct {
                 return c.mismatch(t, v);
             },
             .type => return if (v == .type) v else c.mismatch(t, v),
+            .function => |f| {
+                if (v != .function) return c.mismatch(t, v);
+                if (f.params != null and v.function.params != null and f.params.?.len != v.function.params.?.len) {
+                    try c.issue("expected a function with {d} parameter(s), found {d}", .{ f.params.?.len, v.function.params.?.len });
+                }
+                return v;
+            },
             .nothing => return .null,
             .decl => |d| {
                 if (v == .decl_call) for (d.options) |option| {
@@ -638,6 +682,24 @@ test "check against a schema" {
         \\window{ width: 1, depth: 3 }
         \\extra: 1
     ));
+}
+
+test "function types" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const s = try env.schema(
+        \\use types
+        \\key: types.function{ params: [types.any], returns: types.string }
+    );
+    try testing.expectEqualStrings(
+        \\key: expected a function with 1 parameter(s), found 2
+        \\
+    , try env.checkSource(s, "key: [a, b] => a"));
+    try testing.expectEqualStrings(
+        \\key: expected a function, found an integer
+        \\
+    , try env.checkSource(s, "key: 1"));
 }
 
 test "units convert by their factor" {

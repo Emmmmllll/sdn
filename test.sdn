@@ -1,13 +1,19 @@
 //! This is the doccomment describing the document.
 //! The document itself is either an object or a list.
 //! A list document is written as [ ... ] at the top level.
+
+/// Configuration for this file
+/// This one is special, because it internally sets the schema and
+/// the libraries which can be used.
+/// The runtime can override these values, but it is good to define them
+/// for the lsp without using lsp args.
+/// If they are not disabled by the runtime, they work there as well
 use std.config{
   schema: .file("test_schema.sdn"),
-  libraries: {
+  libraries{
     lib: .file("test_lib.sdn"),
   },
 }
-
 
 // this is an object literal
 // it describes the "meta" field of the root object which itself is an object.
@@ -106,6 +112,12 @@ matrix: [
   [ 3, 4, 5, 6, 7 ],
   [ 4, 5, 6, 7, 8 ],
 ]
+
+/// Lambdas:
+/// [x, y] => x + y
+/// ohne [] ist args eine Liste an argumenten
+/// args => args.join(" ")
+reversed: matrix.map([row] => row.map([cell] => 9 - cell))
 
 // std.screen{ <fields> }
 // is the shorthand form of an function call with an single object parameter:

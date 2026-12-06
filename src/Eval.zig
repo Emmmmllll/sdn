@@ -16,6 +16,7 @@ const Token = @import("Tokenizer.zig").Token;
 const Sema = @import("Sema.zig");
 const Library = @import("Library.zig");
 const schema = @import("schema.zig");
+const methods = @import("methods.zig");
 const value_types = @import("Value.zig");
 const Value = value_types.Value;
 
@@ -47,7 +48,10 @@ pub const Options = struct {
 
 /// Evaluates the whole document. Values and messages are allocated in `arena`.
 pub fn evaluate(arena: Allocator, tree: *const Ast, sema: *const Sema, options: Options) Allocator.Error!Result {
-    var e: Evaluator = .{
+    // In the arena, because lambdas keep using it after evaluation (e.g.
+    // a library function's `run` called from another document).
+    const e = try arena.create(Evaluator);
+    e.* = .{
         .arena = arena,
         .tree = tree,
         .sema = sema,
@@ -77,7 +81,8 @@ pub fn evaluate(arena: Allocator, tree: *const Ast, sema: *const Sema, options: 
 /// Works on trees with syntax errors, so editors keep the schema while the
 /// user is typing.
 pub fn evaluateDirectives(arena: Allocator, tree: *const Ast, sema: *const Sema, options: Options) Allocator.Error!Result {
-    var e: Evaluator = .{
+    const e = try arena.create(Evaluator);
+    e.* = .{
         .arena = arena,
         .tree = tree,
         .sema = sema,
@@ -98,6 +103,23 @@ pub fn evaluateDirectives(arena: Allocator, tree: *const Ast, sema: *const Sema,
 
 const EvalError = error{ EvalFailed, OutOfMemory };
 
+/// The arguments of one lambda call.
+const Frame = struct {
+    lambda: Node.Index,
+    /// One per parameter; for `args => ...` the list of all arguments.
+    values: []const Value,
+    parent: ?*const Frame,
+};
+
+/// A lambda with the arguments of the lambdas around it.
+const Closure = struct {
+    evaluator: *Evaluator,
+    lambda: Node.Index,
+    frame: ?*const Frame,
+};
+
+const max_depth = 256;
+
 pub const Slot = union(enum) {
     unvisited,
     in_progress,
@@ -116,6 +138,10 @@ const Evaluator = struct {
     /// The call node that is the expression of the `use` directive being
     /// evaluated; only it may call a function that returns nothing.
     directive_call: ?Node.Index = null,
+    /// The arguments of the lambdas being called, innermost first.
+    frame: ?*const Frame = null,
+    /// How deeply lambdas are being called, to stop endless recursion.
+    depth: usize = 0,
     errors: std.ArrayList(Error) = .empty,
 
     fn fail(e: *Evaluator, token: TokenIndex, comptime fmt: []const u8, args: anytype) EvalError {
@@ -215,8 +241,64 @@ const Evaluator = struct {
             .field, .use => |decl| e.evalDecl(decl),
             .member => |m| m.value,
             .library => |lib| .{ .library = lib },
+            .param => |param| e.paramValue(param),
             .none => e.fail(e.mainToken(node), "unknown name '{s}'", .{e.slice(e.mainToken(node))}),
         };
+    }
+
+    /// The argument a lambda parameter has in the current call.
+    fn paramValue(e: *Evaluator, param: Node.Index) EvalError!Value {
+        var frame = e.frame;
+        while (frame) |f| : (frame = f.parent) {
+            const lambda = e.tree.extraData(e.data(f.lambda).lhs, Node.Lambda);
+            const params = e.tree.extraRange(lambda.params_start, lambda.params_end);
+            if (std.mem.indexOfScalar(Node.Index, params, param)) |index| return f.values[index];
+        }
+        // A lambda's body is only evaluated when it is called.
+        unreachable;
+    }
+
+    /// A lambda as a function value.
+    fn makeClosure(e: *Evaluator, node: Node.Index) EvalError!Value {
+        const closure = try e.arena.create(Closure);
+        closure.* = .{ .evaluator = e, .lambda = node, .frame = e.frame };
+        const lambda = e.tree.extraData(e.data(node).lhs, Node.Lambda);
+        const count = lambda.params_end - lambda.params_start;
+        // `params` only tells the count; the types come from where it is used.
+        const params = if (e.tag(node) == .lambda_variadic) null else blk: {
+            const list = try e.arena.alloc(*const value_types.Type, count);
+            @memset(list, schema.any_type);
+            break :blk list;
+        };
+        const function = try e.arena.create(value_types.Function);
+        function.* = .{ .call = callClosure, .userdata = closure, .params = params, .accepts_unknown = true };
+        return .{ .function = function };
+    }
+
+    fn callLambda(e: *Evaluator, closure: *const Closure, args: []const Value) EvalError!Value {
+        const node = closure.lambda;
+        const lambda = e.tree.extraData(e.data(node).lhs, Node.Lambda);
+        const count = lambda.params_end - lambda.params_start;
+        const values: []const Value = if (e.tag(node) == .lambda_variadic) blk: {
+            const list = try e.arena.alloc(Value, 1);
+            list[0] = .{ .list = try e.arena.dupe(Value, args) };
+            break :blk list;
+        } else blk: {
+            if (args.len != count) return e.fail(e.mainToken(node), "the function expects {d} argument(s), found {d}", .{ count, args.len });
+            break :blk try e.arena.dupe(Value, args);
+        };
+        if (e.depth >= max_depth) return e.fail(e.mainToken(node), "functions call each other too deeply (more than {d} levels)", .{max_depth});
+
+        const frame = try e.arena.create(Frame);
+        frame.* = .{ .lambda = node, .values = values, .parent = closure.frame };
+        const outer = e.frame;
+        e.frame = frame;
+        e.depth += 1;
+        defer {
+            e.frame = outer;
+            e.depth -= 1;
+        }
+        return e.evalExpr(e.data(node).rhs);
     }
 
     // -- Expressions ----------------------------------------------------------
@@ -231,7 +313,8 @@ const Evaluator = struct {
         const main_token = e.mainToken(node);
         const d = e.data(node);
         switch (e.tag(node)) {
-            .root, .root_list, .field, .use, .use_directive, .switch_prong, .multiline_string_line, .string_text, .string_ref => unreachable,
+            .lambda, .lambda_variadic => return e.makeClosure(node),
+            .root, .root_list, .field, .use, .use_directive, .lambda_param, .switch_prong, .multiline_string_line, .string_text, .string_ref => unreachable,
 
             .number_literal => return switch (try e.parseNumber(main_token)) {
                 .int => |i| .{ .int = i },
@@ -365,8 +448,11 @@ const Evaluator = struct {
                 // Then the fields of the library's own value.
                 if (lib.value) |own| return e.member(own, name_token);
             },
-            else => return e.fail(name_token, "{s} has no field '{s}'", .{ base.kindName(), name }),
+            else => {},
         }
+        // Methods: `xs.map(...)`, `name.upper()`, `config.keys()`.
+        if (methods.receiverOf(base)) |receiver| if (methods.find(receiver, name)) |method| return methods.bind(e.arena, method, base);
+        if (base != .object and base != .library) return e.fail(name_token, "{s} has no field or method '{s}'", .{ base.kindName(), name });
         return e.fail(name_token, "no field or member named '{s}'", .{name});
     }
 
@@ -379,7 +465,7 @@ const Evaluator = struct {
             call.* = .{ .name = callee.enum_literal, .args = args };
             return .{ .decl_call = call };
         }
-        var ctx: value_types.Context = .{ .arena = e.arena };
+        var ctx: value_types.Context = .{ .arena = e.arena, .evaluator = e };
         // Calling a type refines it: `types.int{ min: 1 }`.
         if (callee == .type) {
             return schema.refine(&ctx, callee.type, args) catch |err| switch (err) {
@@ -398,7 +484,8 @@ const Evaluator = struct {
         if (!callee.function.accepts_unknown) for (args) |arg| if (arg == .unknown) return unknown;
         return callee.function.call(&ctx, args) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
-            error.CallFailed => e.fail(token, "{s}", .{ctx.message orelse "call failed"}),
+            // Already reported where it happened (in a lambda of this document).
+            error.CallFailed => if (ctx.reported) error.EvalFailed else e.fail(token, "{s}", .{ctx.message orelse "call failed"}),
         };
     }
 
@@ -574,6 +661,26 @@ const Evaluator = struct {
         }
     }
 };
+
+/// `Function.call` of lambdas.
+fn callClosure(ctx: *value_types.Context, args: []const Value) value_types.Error!Value {
+    const closure: *const Closure = @ptrCast(@alignCast(ctx.userdata.?));
+    const e = closure.evaluator;
+    const errors_before = e.errors.items.len;
+    return e.callLambda(closure, args) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.EvalFailed => {
+            // Called from this evaluator: the error is already reported.
+            if (ctx.evaluator == @as(*anyopaque, e)) {
+                ctx.reported = true;
+                return error.CallFailed;
+            }
+            // From another document: pass the message on.
+            const message = if (e.errors.items.len > errors_before) e.errors.items[e.errors.items.len - 1].message else "the function failed";
+            return ctx.fail("{s}", .{message});
+        },
+    };
+}
 
 /// A value about which nothing is known yet.
 const unknown: Value = .{ .unknown = schema.any_type };
@@ -906,6 +1013,63 @@ test "functions that return nothing" {
     try testEvalError("use std, a: std.config{}", "'config' returns nothing, it can only be used as `use std.config...`");
     // Only the call itself is allowed in the directive, not a call in its arguments.
     try testEvalError("use std\nuse std.config{ schema: std.config{} }", "'config' returns nothing, it can only be used as `use std.config...`");
+}
+
+test "lambdas" {
+    // The example from the design.
+    try testEval(
+        \\use global{ offset: 1 }
+        \\use list: [1, 2, 3, 4]
+        \\result: list.map([x] => x + global.offset)
+    ,
+        \\{"result":[2,3,4,5]}
+    );
+    try testEval(
+        \\use add: [x, y] => x + y
+        \\use rev: args => args.reverse()
+        \\use adder: [x] => [y] => x + y
+        \\use answer: [] => 42
+        \\a: add(1, 2)
+        \\b: rev(1, 2, 3)
+        \\c: adder(1)(2)
+        \\d: answer()
+        \\e: [1, 2, 3].map([x] => "n$x")
+    ,
+        \\{"a":3,"b":[3,2,1],"c":3,"d":42,"e":["n1","n2","n3"]}
+    );
+    try testEvalError("use add: [x, y] => x + y, a: add(1)", "the function expects 2 argument(s), found 1");
+    try testEvalError("use f: [n] => f(n), a: f(1)", "functions call each other too deeply (more than 256 levels)");
+    // An error in the body is reported once, where it happens.
+    try testEvalError("use f: [x] => x + \"a\", a: [1].map(f)", "cannot apply '+' to an integer and a string");
+    // A lambda is a function value: JSON leaves it out.
+    try testEval("use std, f: [x] => x, a: std.math.max(1, 2)",
+        \\{"a":2}
+    );
+}
+
+test "methods" {
+    try testEval(
+        \\use people: [{ name: "bo", age: 3 }, { name: "al", age: 1 }, { name: "cy", age: 3 }]
+        \\sorted: people.sortBy([p] => p.age).map([p] => p.name)
+        \\adults: people.filter([p] => p.age > 2).len()
+        \\al: people.find([p] => p.name == "al").age
+        \\some: people.any([p] => p.age == 1)
+        \\every: people.all([p] => p.age == 1)
+        \\numbers: [3, 1, 2].sort()
+        \\words: "a,b,c".split(",").reverse().join("-")
+        \\shout: "hi".upper()
+        \\ends: [[1, 2].first(), [1, 2].last(), [].first()]
+        \\keys: { x: 1, y: 2 }.keys()
+        \\pairs: { x: 1 }.fields()
+    ,
+        \\{"sorted":["al","bo","cy"],"adults":2,"al":1,"some":true,"every":false,"numbers":[1,2,3],"words":"c-b-a","shout":"HI","ends":[1,2,null],"keys":["x","y"],"pairs":[{"name":"x","value":1}]}
+    );
+    try testEvalError("a: [1, \"x\"].sort()", "cannot sort an integer and a string");
+    try testEvalError("a: [1].filter([x] => x)", "the function must return a bool, found an integer");
+    // A field wins over a method of the same name.
+    try testEval("o{ keys: 1 }, a: o.keys",
+        \\{"o":{"keys":1},"a":1}
+    );
 }
 
 test "list documents" {

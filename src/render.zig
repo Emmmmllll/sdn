@@ -514,6 +514,23 @@ const Renderer = struct {
                 try r.write("use ");
                 try r.expr(d.lhs, depth);
             },
+            .lambda, .lambda_variadic => {
+                const lambda = r.tree.extraData(d.lhs, Node.Lambda);
+                const params = r.tree.extraRange(lambda.params_start, lambda.params_end);
+                if (r.tag(node) == .lambda_variadic) {
+                    try r.writeToken(r.mainToken(params[0]));
+                } else {
+                    try r.write("[");
+                    for (params, 0..) |param, i| {
+                        if (i != 0) try r.write(", ");
+                        try r.writeToken(r.mainToken(param));
+                    }
+                    try r.write("]");
+                }
+                try r.write(" => ");
+                try r.expr(d.rhs, depth);
+            },
+            .lambda_param => unreachable,
         }
     }
 
@@ -633,6 +650,12 @@ test "expressions" {
     try testFormat("a: .init( 1 )[0].x", "a: .init(1)[0].x\n");
     try testFormat("a: 12pt + use std.x", "a: 12pt + use std.x\n");
     try testFormat("@\"a b\": .@\"c d\"", "@\"a b\": .@\"c d\"\n");
+}
+
+test "lambdas" {
+    try testFormat("a: [x,y]=>x+y", "a: [x, y] => x + y\n");
+    try testFormat("a: args=>args", "a: args => args\n");
+    try testFormat("a: xs.map( [x] => x*2 )", "a: xs.map([x] => x * 2)\n");
 }
 
 test "strings" {

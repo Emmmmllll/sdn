@@ -26,6 +26,8 @@ nodes: Ast.NodeList = .empty,
 extra_data: std.ArrayList(u32) = .empty,
 /// Temporary child lists. Each function shrinks it back before returning.
 scratch: std.ArrayList(Node.Index) = .empty,
+/// Set while parsing switch cases, where `x => ...` is a prong, not a lambda.
+in_switch_case: bool = false,
 
 pub fn deinit(p: *Parse) void {
     p.errors.deinit(p.gpa);
@@ -447,7 +449,11 @@ fn parsePrimaryExpr(p: *Parse) Error!Node.Index {
         .string_start => return p.parseString(),
         .multiline_string_start => return p.parseMultilineString(),
         .raw_string_line => return p.parseRawString(),
-        .identifier => return p.addNode(.identifier, p.nextToken(), 0, 0),
+        .identifier => {
+            // `args => ...`: a lambda taking all arguments as a list.
+            if (!p.in_switch_case and p.token_tags[p.tok_i + 1] == .fat_arrow) return p.parseLambda();
+            return p.addNode(.identifier, p.nextToken(), 0, 0);
+        },
         .keyword_true, .keyword_false => return p.addNode(.bool_literal, p.nextToken(), 0, 0),
         .keyword_null => return p.addNode(.null_literal, p.nextToken(), 0, 0),
         .period => {
@@ -462,7 +468,11 @@ fn parsePrimaryExpr(p: *Parse) Error!Node.Index {
             return p.addNode(.grouped_expression, l_paren, expr, r_paren);
         },
         .l_brace => return p.parseObject(),
-        .l_bracket => return p.parseList(),
+        .l_bracket => {
+            // `[x, y] => ...`: a lambda, if `=>` follows the matching `]`.
+            if (!p.in_switch_case and p.bracketIsLambda()) return p.parseLambda();
+            return p.parseList();
+        },
         .keyword_if => return p.parseIf(),
         .keyword_switch => return p.parseSwitch(),
         .keyword_use => return p.parseUseExpr(),
@@ -534,6 +544,9 @@ fn parseSwitchProng(p: *Parse) Error!Node.Index {
     defer p.scratch.shrinkRetainingCapacity(top);
 
     if (p.eatToken(.keyword_else) == null) {
+        const outer = p.in_switch_case;
+        p.in_switch_case = true;
+        defer p.in_switch_case = outer;
         while (true) {
             try p.scratch.append(p.gpa, try p.expectExpr());
             if (p.eatToken(.comma) == null or p.current() == .fat_arrow) break;
@@ -543,6 +556,55 @@ fn parseSwitchProng(p: *Parse) Error!Node.Index {
     const arrow = try p.expectToken(.fat_arrow);
     const value = try p.expectExpr();
     return p.addNode(.switch_prong, arrow, try p.addExtra(cases), value);
+}
+
+/// Whether the `[` at the current token starts a lambda: its matching `]`
+/// is followed by `=>`.
+fn bracketIsLambda(p: *const Parse) bool {
+    var depth: usize = 0;
+    var i = p.tok_i;
+    while (true) : (i += 1) {
+        switch (p.token_tags[i]) {
+            .eof => return false,
+            .l_bracket, .l_brace, .l_paren => depth += 1,
+            .r_bracket, .r_brace, .r_paren => {
+                depth -= 1;
+                if (depth == 0) return p.token_tags[i] == .r_bracket and p.token_tags[i + 1] == .fat_arrow;
+            },
+            else => {},
+        }
+    }
+}
+
+/// `[x, y] => body` or `args => body`.
+fn parseLambda(p: *Parse) Error!Node.Index {
+    const top = p.scratch.items.len;
+    defer p.scratch.shrinkRetainingCapacity(top);
+    const first = p.tok_i;
+    const variadic = p.current() == .identifier;
+    if (variadic) {
+        try p.scratch.append(p.gpa, try p.addNode(.lambda_param, p.nextToken(), 0, 0));
+    } else {
+        _ = try p.expectToken(.l_bracket);
+        while (p.current() != .r_bracket) {
+            const index: u32 = @intCast(p.scratch.items.len - top);
+            try p.scratch.append(p.gpa, try p.addNode(.lambda_param, try p.expectToken(.identifier), 0, index));
+            if (p.eatToken(.comma) == null) break;
+        }
+        _ = try p.expectToken(.r_bracket);
+    }
+    const arrow = try p.expectToken(.fat_arrow);
+    // Lambdas in the body are fine again, even inside a switch case.
+    const outer = p.in_switch_case;
+    p.in_switch_case = false;
+    defer p.in_switch_case = outer;
+    const body = try p.expectExpr();
+    const params = try p.listToSpan(p.scratch.items[top..]);
+    return p.addNode(if (variadic) .lambda_variadic else .lambda, arrow, try p.addExtra(Node.Lambda{
+        .params_start = params.start,
+        .params_end = params.end,
+        .first_token = first,
+    }), body);
 }
 
 /// `use a.b.c` as an expression.
@@ -970,6 +1032,47 @@ test "multiline string ends at the end of its line" {
     try testErrors("a:\n  \\\\x $\nb: 1", &.{.unescaped_dollar});
     // A raw string doesn't swallow the newline before the next field.
     try testErrors("a:\n  #\\\\x\nb: 1", &.{});
+}
+
+test "lambdas" {
+    try testParse(
+        \\a: [x, y] => x + y
+        \\b: args => args
+        \\c: [] => 1
+        \\d: f([x] => x.name)
+        \\e: switch (v) { x => [y] => y }
+    ,
+        \\root
+        \\  field a
+        \\    lambda x y
+        \\      binary +
+        \\        identifier x
+        \\        identifier y
+        \\  field b
+        \\    lambda_variadic args
+        \\      identifier args
+        \\  field c
+        \\    lambda
+        \\      number_literal 1
+        \\  field d
+        \\    call
+        \\      identifier f
+        \\      lambda x
+        \\        field_access .name
+        \\          identifier x
+        \\  field e
+        \\    switch_expr
+        \\      identifier v
+        \\      switch_prong
+        \\        identifier x
+        \\        =>
+        \\          lambda y
+        \\            identifier y
+        \\
+    );
+    // A list followed by something else stays a list.
+    try testErrors("a: [x, y]", &.{});
+    try testErrors("a: [1] => 2", &.{.expected_token});
 }
 
 test "literal errors" {

@@ -138,6 +138,8 @@ pub const Type = struct {
         /// No value: a function returning nothing can only be called in a
         /// `use` directive, like `use std.config{ ... }`.
         nothing,
+        /// A function value, e.g. a lambda `[x] => x * 2`.
+        function: struct { params: ?[]const *const Type = null, returns: ?*const Type = null },
     };
 
     pub const DeclOption = struct {
@@ -180,11 +182,29 @@ pub const Context = struct {
     userdata: ?*anyopaque = null,
     /// Set by `fail`.
     message: ?[]const u8 = null,
+    /// The evaluator making the call (opaque); lambdas use it to tell
+    /// whether their errors were already reported.
+    evaluator: ?*anyopaque = null,
+    /// The error was already reported (e.g. inside a lambda body); the
+    /// caller shouldn't add another message.
+    reported: bool = false,
 
     /// Records an error message and returns `error.CallFailed`.
     pub fn fail(ctx: *Context, comptime fmt: []const u8, args: anytype) Error {
         ctx.message = try std.fmt.allocPrint(ctx.arena, fmt, args);
         return error.CallFailed;
+    }
+
+    /// Calls a function value (a callback like the `f` in `list.map(f)`).
+    pub fn callFunction(ctx: *Context, function: *const Function, args: []const Value) Error!Value {
+        var inner = ctx.*;
+        inner.userdata = function.userdata;
+        inner.message = null;
+        inner.reported = false;
+        const result = function.call(&inner, args);
+        ctx.message = inner.message;
+        ctx.reported = inner.reported;
+        return result;
     }
 
     /// Checks the argument count.

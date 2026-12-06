@@ -15,6 +15,7 @@ const Value = @import("Value.zig").Value;
 const Type = @import("Value.zig").Type;
 const schema = @import("schema.zig");
 const analysis = @import("analysis.zig");
+const methods_mod = @import("methods.zig");
 
 /// A byte range in the source.
 pub const Loc = struct {
@@ -29,7 +30,7 @@ pub const Diagnostic = struct {
 };
 
 /// The semantic token types, in legend order.
-pub const TokenType = enum { namespace, type, enumMember, property, variable, function, keyword, string, number, operator, comment };
+pub const TokenType = enum { namespace, type, enumMember, property, variable, function, keyword, string, number, operator, comment, parameter };
 /// The semantic token modifiers, in legend order (bit index).
 pub const TokenModifier = enum { declaration, documentation };
 
@@ -128,7 +129,7 @@ pub const Document = struct {
         for (tags, main_tokens, datas, 0..) |node_tag, main, d, i| {
             const node: Node.Index = @intCast(i);
             switch (node_tag) {
-                .field, .identifier => doc.token_nodes[main] = node,
+                .field, .identifier, .lambda_param => doc.token_nodes[main] = node,
                 .use, .unit_literal, .enum_literal => doc.token_nodes[main + 1] = node,
                 .field_access => doc.token_nodes[d.rhs] = node,
                 else => {},
@@ -227,7 +228,13 @@ pub const Document = struct {
                         const call = doc.tree.extraData(doc.data(parent).rhs, Node.Call);
                         const args = doc.tree.extraRange(call.args_start, call.args_end);
                         const index = std.mem.indexOfScalar(Node.Index, args, n) orelse return null;
-                        break try doc.paramType(arena, doc.data(parent).lhs, index) orelse return null;
+                        const callee = doc.data(parent).lhs;
+                        // An argument of a decl literal call like `.shell(...)`:
+                        // the parameter of that form of the expected type.
+                        if (doc.tag(callee) == .enum_literal) {
+                            break try doc.declParamType(arena, parent, index) orelse return null;
+                        }
+                        break try doc.paramType(arena, callee, index) orelse return null;
                     },
                     else => return null,
                 },
@@ -236,6 +243,22 @@ pub const Document = struct {
         };
         std.mem.reverse(Ast.PathSegment, reversed.items);
         return typeAt(base, reversed.items);
+    }
+
+    /// The type of argument `index` of a decl literal call (`.shell(..., .arg(0))`).
+    fn declParamType(doc: *const Document, arena: Allocator, call: Node.Index, index: usize) Allocator.Error!?*const Type {
+        const expected = try doc.expectedType(arena, call) orelse return null;
+        const d = switch (unwrapOptional(expected).kind) {
+            .decl => |d| d,
+            else => return null,
+        };
+        const name = doc.tree.identifierName(doc.mainToken(doc.data(call).lhs) + 1);
+        for (d.options) |option| {
+            if (!std.mem.eql(u8, option.name, name) or option.params.len == 0) continue;
+            if (index < option.params.len) return option.params[index];
+            return if (option.variadic) option.params[option.params.len - 1] else null;
+        }
+        return null;
     }
 
     /// The type of parameter `index` of what `callee` names: a function's
@@ -262,6 +285,7 @@ pub const Document = struct {
         const value: Value = switch (doc.sema.targets[callee]) {
             .member => |m| m.value,
             .library => |lib| .{ .library = lib },
+            .param => return null,
             .field, .use => |decl| blk: {
                 const result = doc.result orelse return null;
                 break :blk result.declValue(decl) orelse return null;
@@ -497,11 +521,13 @@ pub const Document = struct {
             .use => .{ .type = doc.useType(node), .modifiers = decl_bit },
             .unit_literal => .{ .type = .type },
             .enum_literal => .{ .type = .enumMember },
+            .lambda_param => .{ .type = .parameter, .modifiers = decl_bit },
             .identifier, .field_access => switch (doc.sema.targets[node]) {
                 .field => .{ .type = .property },
                 .use => |use| .{ .type = doc.useType(use) },
                 .member => |m| .{ .type = valueType(m.value) },
                 .library => .{ .type = .namespace },
+                .param => .{ .type = .parameter },
                 .none => .{ .type = if (doc.tag(node) == .field_access) .property else .variable },
             },
             else => null,
@@ -537,10 +563,56 @@ pub const Document = struct {
                 .field, .use => |decl| try doc.describeDecl(arena, decl),
                 .member => |m| try describeMember(arena, doc.tree.identifierName(token), m),
                 .library => |lib| try std.fmt.allocPrint(arena, "library\n\n{s}", .{lib.doc}),
+                .param => |param| try std.fmt.allocPrint(arena, "```sdn\n(parameter) {s}\n```", .{doc.tree.tokenSlice(doc.mainToken(param))}),
                 .none => null,
             },
+            .lambda_param => try std.fmt.allocPrint(arena, "```sdn\n(parameter) {s}\n```", .{doc.tree.tokenSlice(doc.mainToken(node))}),
+            .enum_literal => try doc.describeEnumLiteral(arena, node),
             else => null,
         };
+    }
+
+    /// An enum literal or decl literal (`.safe`, `.file(...)`, `.arg(0)`)
+    /// described by the type expected where it stands.
+    fn describeEnumLiteral(doc: *const Document, arena: Allocator, node: Node.Index) Allocator.Error!?[]const u8 {
+        const name = doc.tree.identifierName(doc.mainToken(node) + 1);
+        // For `.file(...)`, the expected type is that of the whole call.
+        const parent = doc.parents[node];
+        const value = if (parent != no_parent and (doc.tag(parent) == .call or doc.tag(parent) == .call_object) and doc.data(parent).lhs == node) parent else node;
+        const expected = try doc.expectedType(arena, value) orelse return null;
+        const t = unwrapOptional(expected);
+
+        var w: std.Io.Writer.Allocating = .init(arena);
+        const out = &w.writer;
+        switch (t.kind) {
+            .decl => |d| {
+                const option = for (d.options) |option| {
+                    if (std.mem.eql(u8, option.name, name)) break option;
+                } else return null;
+                out.print("```sdn\n.{s}(", .{name}) catch return error.OutOfMemory;
+                for (option.params, 0..) |param, i| {
+                    if (i != 0) out.writeAll(", ") catch return error.OutOfMemory;
+                    out.writeAll(schema.describe(param)) catch return error.OutOfMemory;
+                }
+                if (option.variadic) out.writeAll(", ...") catch return error.OutOfMemory;
+                out.print(")\n```\n\n{s}", .{option.doc}) catch return error.OutOfMemory;
+                if (t.name.len != 0) out.print("\n\nA form of {s}.", .{t.name}) catch return error.OutOfMemory;
+            },
+            .@"enum" => |names| {
+                out.print("```sdn\n.{s}\n```\n\nOne of", .{name}) catch return error.OutOfMemory;
+                for (names, 0..) |n, i| out.print("{s} `.{s}`", .{ if (i == 0) "" else ",", n }) catch return error.OutOfMemory;
+                if (t.doc.len != 0) out.print("\n\n{s}", .{t.doc}) catch return error.OutOfMemory;
+            },
+            .@"union" => |fields| {
+                const field = for (fields) |f| {
+                    if (std.mem.eql(u8, f.name, name)) break f;
+                } else return null;
+                out.print("```sdn\n.{s}\n```", .{name}) catch return error.OutOfMemory;
+                if (field.doc.len != 0) out.print("\n\n{s}", .{field.doc}) catch return error.OutOfMemory;
+            },
+            else => return null,
+        }
+        return w.written();
     }
 
     fn describeDecl(doc: *const Document, arena: Allocator, decl: Node.Index) Allocator.Error![]const u8 {
@@ -621,6 +693,7 @@ pub const Document = struct {
                     .{ .local = doc.tokenLoc(doc.declName(decl)) },
                 .member => |m| doc.memberDefinition(arena, m),
                 .library => |lib| doc.libraryDefinition(arena, lib),
+                .param => |param| .{ .local = doc.tokenLoc(doc.mainToken(param)) },
                 .none => null,
             },
             else => null,
@@ -732,11 +805,47 @@ pub const Document = struct {
             return list.items;
         };
 
-        var segments = std.mem.splitScalar(u8, path[0..last_dot], '.');
-        var place = doc.placeOfName(segments.first());
-        while (segments.next()) |name| place = doc.memberPlace(place, name, 0);
-        try doc.memberCompletions(arena, place, &list);
+        const first_name = path[0 .. std.mem.indexOfScalar(u8, path, '.') orelse path.len];
+        if (doc.paramAt(first_name, start) == null and doc.tree.errors.len != 0) {
+            // `[q] => q.` doesn't parse, so the lambda is missing from the
+            // tree: complete in a copy with a name after the dot.
+            if (try doc.patched(arena, end)) |copy| if (copy.paramAt(first_name, start) != null) {
+                try copy.memberPathCompletions(arena, path[0..last_dot], start, &list);
+                return list.items;
+            };
+        }
+        try doc.memberPathCompletions(arena, path[0..last_dot], start, &list);
         return list.items;
+    }
+
+    /// Completes the members of `path` (`a.b` in `a.b.`), typed at `start`.
+    fn memberPathCompletions(doc: *const Document, arena: Allocator, path: []const u8, start: usize, list: *std.ArrayList(Completion)) Allocator.Error!void {
+        var segments = std.mem.splitScalar(u8, path, '.');
+        const first_name = segments.first();
+        var place = if (doc.paramAt(first_name, start)) |param| doc.paramPlace(param, 0) else doc.placeOfName(first_name);
+        while (segments.next()) |name| place = doc.memberPlace(place, name, 0);
+        try doc.memberCompletions(arena, place, list);
+    }
+
+    /// The document parsed again with a placeholder name inserted at
+    /// `offset`, without evaluating it. Null if it still doesn't parse there.
+    fn patched(doc: *const Document, arena: Allocator, offset: usize) Allocator.Error!?*const Document {
+        const text = try std.mem.concatWithSentinel(arena, u8, &.{ doc.source[0..offset], "_", doc.source[offset..] }, 0);
+        const copy = try arena.create(Document);
+        copy.* = doc.*;
+        copy.source = text;
+        const tree = try arena.create(Ast);
+        tree.* = try Ast.parse(arena, text);
+        copy.tree = tree;
+        const sema = try arena.create(Sema);
+        sema.* = try Sema.analyze(arena, tree, .{ .libraries = doc.libraries });
+        copy.sema = sema;
+        copy.result = null;
+        copy.parents = try arena.alloc(Node.Index, copy.tree.nodes.len);
+        @memset(copy.parents, no_parent);
+        copy.parents[0] = 0;
+        copy.setParents(0);
+        return copy;
     }
 
     /// Paths of two or more names whose last name starts with `prefix`:
@@ -993,7 +1102,32 @@ pub const Document = struct {
         object: Node.Index,
         library: *const Library,
         value: Value,
+        /// A list or string: only methods.
+        methods: methods_mod.Receiver,
     };
+
+    /// The parameter `name` of the innermost lambda around `offset`.
+    fn paramAt(doc: *const Document, name: []const u8, offset: usize) ?Node.Index {
+        const starts = doc.tree.tokens.items(.start);
+        var best: ?Node.Index = null;
+        var best_start: usize = 0;
+        for (doc.tree.nodes.items(.tag), 0..) |t, i| {
+            if (t != .lambda_param) continue;
+            const param: Node.Index = @intCast(i);
+            if (!std.mem.eql(u8, doc.tree.identifierName(doc.mainToken(param)), name)) continue;
+            const lambda = doc.parents[param];
+            // Parts the parser dropped after a syntax error.
+            if (lambda == no_parent) continue;
+            const lambda_start = starts[doc.tree.firstToken(lambda)];
+            const lambda_end = doc.tree.tokens.items(.end)[doc.tree.lastToken(lambda)];
+            if (offset < lambda_start or offset > lambda_end) continue;
+            if (best == null or lambda_start > best_start) {
+                best = param;
+                best_start = lambda_start;
+            }
+        }
+        return best;
+    }
 
     fn placeOfName(doc: *const Document, name: []const u8) Place {
         for (doc.tree.rootItems()) |item| {
@@ -1030,16 +1164,76 @@ pub const Document = struct {
                 .field, .use => |decl| doc.resolvePlace(.{ .decl = decl }, depth + 1),
                 .member => |m| placeOfValue(m.value),
                 .library => |lib| .{ .library = lib },
+                .param => |param| doc.paramPlace(param, depth + 1),
                 .none => .none,
             },
+            .list => .{ .methods = .list },
+            .string, .multiline_string, .raw_string => .{ .methods = .string },
             else => .none,
         };
+    }
+
+    /// What a lambda parameter holds, from where the lambda is used:
+    /// in `people.map([p] => p.name)`, `p` is an item of `people`.
+    fn paramPlace(doc: *const Document, param: Node.Index, depth: usize) Place {
+        if (depth > 32) return .none;
+        const lambda = doc.parents[param];
+        if (lambda == no_parent) return .none;
+        if (doc.tag(lambda) == .lambda_variadic) return .{ .methods = .list };
+        const call = doc.parents[lambda];
+        if (call == no_parent or doc.tag(call) != .call) return .none;
+        const callee = doc.data(call).lhs;
+        if (doc.tag(callee) != .field_access) return .none;
+        const name = doc.tree.identifierName(doc.data(callee).rhs);
+        if (methods_mod.find(.list, name) == null or doc.data(param).rhs != 0) return .none;
+        return doc.itemPlace(doc.data(callee).lhs, depth + 1);
+    }
+
+    /// The place of the items of the list `expr`.
+    fn itemPlace(doc: *const Document, expr: Node.Index, depth: usize) Place {
+        if (depth > 32) return .none;
+        switch (doc.tag(expr)) {
+            .list => {
+                const items = doc.tree.containerItems(expr);
+                return if (items.len == 0) .none else doc.placeOfExpr(items[0], depth + 1);
+            },
+            .grouped_expression, .use_expr => return doc.itemPlace(doc.data(expr).lhs, depth + 1),
+            .identifier, .field_access => switch (doc.sema.targets[expr]) {
+                .field, .use => |decl| {
+                    const value = doc.data(decl).lhs;
+                    if (value != 0) {
+                        const from_source = doc.itemPlace(value, depth + 1);
+                        if (from_source != .none) return from_source;
+                    }
+                    if (doc.result) |result| if (result.declValue(decl)) |v| {
+                        const list = v.resolved();
+                        if (list == .list and list.list.len > 0) return placeOfValue(list.list[0].resolved());
+                    };
+                    return .none;
+                },
+                .member => |m| return if (m.value == .list and m.value.list.len > 0) placeOfValue(m.value.list[0]) else .none,
+                else => return .none,
+            },
+            // Methods that keep the items: `people.filter(...).sortBy(...)`.
+            .call => {
+                const callee = doc.data(expr).lhs;
+                if (doc.tag(callee) != .field_access) return .none;
+                const name = doc.tree.identifierName(doc.data(callee).rhs);
+                for ([_][]const u8{ "filter", "sort", "sortBy", "reverse" }) |keeps| {
+                    if (std.mem.eql(u8, name, keeps)) return doc.itemPlace(doc.data(callee).lhs, depth + 1);
+                }
+                return .none;
+            },
+            else => return .none,
+        }
     }
 
     fn placeOfValue(value: Value) Place {
         return switch (value) {
             .library => |lib| .{ .library = lib },
             .object => .{ .value = value },
+            .list => .{ .methods = .list },
+            .string => .{ .methods = .string },
             else => .none,
         };
     }
@@ -1057,17 +1251,21 @@ pub const Document = struct {
             .value => |value| if (value == .object) for (value.object) |f| {
                 if (std.mem.eql(u8, f.name, name)) return placeOfValue(f.value);
             },
-            .decl, .none => {},
+            .decl, .none, .methods => {},
         }
         return .none;
     }
 
     fn memberCompletions(doc: *const Document, arena: Allocator, place: Place, list: *std.ArrayList(Completion)) Allocator.Error!void {
         switch (doc.resolvePlace(place, 0)) {
-            .object => |object| for (doc.tree.containerItems(object)) |item| {
-                // `use` bindings are private.
-                if (doc.tag(item) == .field) try list.append(arena, try doc.declCompletion(arena, item));
+            .object => |object| {
+                for (doc.tree.containerItems(object)) |item| {
+                    // `use` bindings are private.
+                    if (doc.tag(item) == .field) try list.append(arena, try doc.declCompletion(arena, item));
+                }
+                try methodCompletions(arena, .object, list);
             },
+            .methods => |receiver| try methodCompletions(arena, receiver, list),
             .library => |lib| {
                 for (lib.members.keys(), lib.members.values()) |name, member| {
                     try list.append(arena, .{
@@ -1086,10 +1284,27 @@ pub const Document = struct {
                 }
                 if (lib.value) |own| try doc.memberCompletions(arena, placeOfValue(own), list);
             },
-            .value => |value| if (value == .object) for (value.object) |f| {
-                try list.append(arena, .{ .label = f.name, .kind = .field, .detail = f.value.kindName() });
+            .value => |value| if (value == .object) {
+                for (value.object) |f| {
+                    try list.append(arena, .{ .label = f.name, .kind = .field, .detail = f.value.kindName() });
+                }
+                try methodCompletions(arena, .object, list);
             },
             .decl, .none => {},
+        }
+    }
+
+    fn methodCompletions(arena: Allocator, receiver: methods_mod.Receiver, list: *std.ArrayList(Completion)) Allocator.Error!void {
+        for (methods_mod.all(receiver)) |method| {
+            const function: @import("Value.zig").Function = .{ .call = undefined, .params = method.params, .returns = method.returns };
+            try list.append(arena, .{
+                .label = method.name,
+                .kind = .function,
+                .detail = "method",
+                .documentation = method.doc,
+                .insert_text = try callInsert(arena, method.name, &function),
+                .snippet = true,
+            });
         }
     }
 };
@@ -1297,6 +1512,33 @@ test "hover and definition" {
     try testing.expectEqualStrings("math.pi", pi_def.member);
 }
 
+test "completion of lambda parameters" {
+    var t: TestDoc = undefined;
+    try t.init(
+        \\use people: [{ name: "bo", age: 3 }]
+        \\a: people.filter([p] => p.age > 1).map([q] => q.)
+        \\c: people.map([r] => r.name)
+        \\b: [x] => x.
+    );
+    defer t.deinit();
+    const a = t.arena.allocator();
+    var labels: std.ArrayList(u8) = .empty;
+    for (try t.doc.completions(a, t.offsetOf("q.)") + 2)) |item| try labels.print(a, "{s} ", .{item.label});
+    try testing.expectEqualStrings("name age keys values fields ", labels.items);
+    // Unknown where the lambda is used: nothing to offer.
+    try testing.expectEqual(@as(usize, 0), (try t.doc.completions(a, t.offsetOf("x.") + 2)).len);
+    // Hover and go to definition of a parameter.
+    try testing.expect(std.mem.indexOf(u8, (try t.doc.hover(a, t.offsetOf("r.name"))).?, "(parameter) r") != null);
+    const def = (try t.doc.definition(a, t.offsetOf("r.name"))).?;
+    try testing.expectEqual(t.offsetOf("r] =>"), def.local.start);
+    // Lambda parameters are highlighted as parameters.
+    var found = false;
+    for (try t.doc.semanticTokens(a)) |token| {
+        if (token.type == .parameter) found = true;
+    }
+    try testing.expect(found);
+}
+
 test "completion" {
     var t: TestDoc = undefined;
     try t.init(
@@ -1321,10 +1563,10 @@ test "completion" {
         }
     }.labels;
     // The document has a syntax error at `meta.`, but completion still works.
-    try testing.expectEqualStrings("name version ", try labels(a, try t.doc.completions(a, t.offsetOf("meta.\n") + 5)));
-    try testing.expectEqualStrings("name version ", try labels(a, try t.doc.completions(a, t.offsetOf("alias.\n") + 6)));
+    try testing.expectEqualStrings("name version keys values fields ", try labels(a, try t.doc.completions(a, t.offsetOf("meta.\n") + 5)));
+    try testing.expectEqualStrings("name version keys values fields ", try labels(a, try t.doc.completions(a, t.offsetOf("alias.\n") + 6)));
     try testing.expectEqualStrings("pi e pow sqrt abs min max ", try labels(a, try t.doc.completions(a, t.offsetOf("math.\n") + 5)));
-    try testing.expectEqualStrings("name version ", try labels(a, try t.doc.completions(a, t.offsetOf("meta.\"") + 5)));
+    try testing.expectEqualStrings("name version keys values fields ", try labels(a, try t.doc.completions(a, t.offsetOf("meta.\"") + 5)));
     const top = try labels(a, try t.doc.completions(a, t.offsetOf("alias")));
     for ([_][]const u8{ "meta ", "alias ", "std ", "hidden ", "switch " }) |name| {
         try testing.expect(std.mem.indexOf(u8, top, name) != null);
@@ -1570,6 +1812,29 @@ test "paths to names anywhere" {
     defer after.deinit();
     const after_max = find(try after.completions(a, after_source.len - 1), "std.math.max").?;
     try testing.expectEqual(@as(usize, "//! Doc.\nuse lib0\n".len), after_max.import.?.offset);
+}
+
+test "hover on decl and enum literals" {
+    var std_lib = try stdlib.createStdLibrary(testing.allocator, .{});
+    defer std_lib.deinit(testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const options: Options = .{ .libraries = &.{.{ .name = "std", .library = &std_lib }}, .builtins_by_use = true };
+
+    const source = "use lib, use types\nf: lib.function{ params: [types.string], run: .shell(\"echo\", .arg(0)) }\nm: types.enum(.a, .b)\n";
+    const doc = try Document.init(testing.allocator, source, options);
+    defer doc.deinit();
+    const shell = (try doc.hover(a, std.mem.indexOf(u8, source, "shell").?)).?;
+    try testing.expect(std.mem.startsWith(u8, shell, "```sdn\n.shell(ShellPart, ...)\n```"));
+    const arg = (try doc.hover(a, std.mem.indexOf(u8, source, "arg").?)).?;
+    try testing.expect(std.mem.indexOf(u8, arg, "The n-th argument") != null);
+
+    const config_source = "use std.config{ schema: .file(\"s.sdn\") }\n";
+    const config = try Document.init(testing.allocator, config_source, options);
+    defer config.deinit();
+    const file = (try config.hover(a, std.mem.indexOf(u8, config_source, "file").?)).?;
+    try testing.expect(std.mem.startsWith(u8, file, "```sdn\n.file(a string)\n```"));
 }
 
 test "documents being typed" {

@@ -128,6 +128,13 @@ pub const Node = struct {
         r_brace: TokenIndex,
     };
 
+    pub const Lambda = struct {
+        params_start: u32,
+        params_end: u32,
+        /// `[`, or the parameter of a variadic lambda.
+        first_token: TokenIndex,
+    };
+
     pub const Tag = enum {
         /// Object document. `lhs..rhs` is the range of items in extra_data.
         root,
@@ -197,6 +204,13 @@ pub const Node = struct {
         switch_prong,
         /// `use path` as an expression. `lhs` is the path.
         use_expr,
+        /// `[x, y] => rhs`. main_token is `=>`, `lhs` a `Lambda` in extra_data
+        /// with the `lambda_param` nodes.
+        lambda,
+        /// `args => rhs`: all arguments as one list. Like `lambda`, with one param.
+        lambda_variadic,
+        /// A lambda parameter. main_token is its name, `rhs` its index.
+        lambda_param,
     };
 };
 
@@ -414,6 +428,12 @@ pub fn children(tree: Ast, node: Node.Index) ChildIterator {
             it.tail = tree.extraRange(cases.start, cases.end);
             it.push(data.rhs);
         },
+        .lambda, .lambda_variadic => {
+            const lambda = tree.extraData(data.lhs, Node.Lambda);
+            it.tail = tree.extraRange(lambda.params_start, lambda.params_end);
+            it.push(data.rhs);
+        },
+        .lambda_param => {},
         .number_literal,
         .unit_literal,
         .raw_string,
@@ -440,6 +460,7 @@ pub fn firstToken(tree: Ast, node: Node.Index) TokenIndex {
             n = tree.extra_data[cases.start];
         },
         .root, .root_list => return 0,
+        .lambda, .lambda_variadic => return tree.extraData(datas[n].lhs, Node.Lambda).first_token,
         else => return main_tokens[n],
     };
 }
@@ -472,7 +493,8 @@ pub fn lastToken(tree: Ast, node: Node.Index) TokenIndex {
             n = tree.extra_data[lines.end - 1];
         },
         .raw_string, .grouped_expression, .field_access => return datas[n].rhs,
-        .number_literal, .string_text, .identifier, .bool_literal, .null_literal => return main_tokens[n],
+        .number_literal, .string_text, .identifier, .bool_literal, .null_literal, .lambda_param => return main_tokens[n],
+        .lambda, .lambda_variadic => n = datas[n].rhs,
         .unit_literal, .enum_literal => return main_tokens[n] + 1,
         .bool_not, .negation, .use_expr, .string_ref, .use_directive => n = datas[n].lhs,
         .binary, .call_object, .switch_prong => n = datas[n].rhs,
@@ -599,6 +621,10 @@ fn dumpNode(tree: Ast, w: *Writer, node: Node.Index, depth: usize) Writer.Error!
         .switch_prong => if (tree.extraData(data.lhs, Node.SubRange).start == tree.extraData(data.lhs, Node.SubRange).end) {
             try w.writeAll(" else");
         },
+        .lambda, .lambda_variadic => {
+            const lambda = tree.extraData(data.lhs, Node.Lambda);
+            for (tree.extraRange(lambda.params_start, lambda.params_end)) |param| try w.print(" {s}", .{tree.tokenSlice(tree.nodes.items(.main_token)[param])});
+        },
         else => {},
     }
     try w.writeByte('\n');
@@ -652,6 +678,7 @@ fn dumpNode(tree: Ast, w: *Writer, node: Node.Index, depth: usize) Writer.Error!
             try w.writeAll("=>\n");
             try tree.dumpNode(w, data.rhs, d + 1);
         },
+        .lambda, .lambda_variadic => try tree.dumpNode(w, data.rhs, d),
         .number_literal,
         .unit_literal,
         .string_text,
@@ -659,6 +686,7 @@ fn dumpNode(tree: Ast, w: *Writer, node: Node.Index, depth: usize) Writer.Error!
         .enum_literal,
         .bool_literal,
         .null_literal,
+        .lambda_param,
         => {},
     }
 }

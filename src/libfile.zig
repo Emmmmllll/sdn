@@ -530,6 +530,23 @@ test "functions that return nothing" {
     try testing.expectEqualStrings("'setup' returns nothing, it can only be used as `use tools.setup...`", bad.errors[0].message);
 }
 
+test "lambdas as run" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const tools = try env.loadLibrary(
+        \\use lib, use types
+        \\greet: lib.function{ params: [types.string], returns: types.string, run: [name] => "Hello, $name" }
+        \\broken: lib.function{ params: [types.int], returns: types.int, run: [n] => n + "x" }
+    );
+    // Called from another document than the one that defines the lambda.
+    const ok = try env.run(tools, "use tools, a: tools.greet(\"SDN\")");
+    try testing.expectEqual(@as(usize, 0), ok.errors.len);
+    try testing.expectEqualStrings("Hello, SDN", ok.value.object[0].value.string);
+    const bad = try env.run(tools, "use tools, a: tools.broken(1)");
+    try testing.expectEqualStrings("cannot apply '+' to an integer and a string", bad.errors[0].message);
+}
+
 test "errors in library files" {
     var env: TestEnv = undefined;
     try env.init();

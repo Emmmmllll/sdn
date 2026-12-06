@@ -275,6 +275,23 @@ const Generator = struct {
             .number => try out.writeAll("types.number"),
             .void => try out.writeAll("types.void"),
             .type => try out.writeAll("types.type"),
+            .function => |f| {
+                try out.writeAll("types.function{");
+                if (f.params) |params| {
+                    try out.writeAll(" params: [");
+                    for (params, 0..) |p, i| {
+                        try out.writeAll(if (i == 0) " " else ", ");
+                        try g.typeExpr(p, depth);
+                    }
+                    try out.writeAll(if (params.len == 0) "]" else " ]");
+                    if (f.returns != null) try out.writeAll(",");
+                }
+                if (f.returns) |r| {
+                    try out.writeAll(" returns: ");
+                    try g.typeExpr(r, depth);
+                }
+                try out.writeAll(" }");
+            },
             .nothing => try out.writeAll("types.nothing"),
             .int => |range| {
                 try out.writeAll("types.int");

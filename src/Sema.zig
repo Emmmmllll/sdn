@@ -16,6 +16,7 @@ const Ast = @import("Ast.zig");
 const Node = Ast.Node;
 const TokenIndex = Ast.TokenIndex;
 const Library = @import("Library.zig");
+const methods = @import("methods.zig");
 
 const Sema = @This();
 
@@ -37,6 +38,8 @@ pub const Target = union(enum) {
     /// A library named directly, e.g. `std` in `x: use std.os` without a
     /// `use std` binding.
     library: *const Library,
+    /// A `lambda_param` node: a parameter of an enclosing lambda.
+    param: Node.Index,
 };
 
 pub const Error = struct {
@@ -74,6 +77,7 @@ pub fn analyze(gpa: Allocator, tree: *const Ast, options: Options) Allocator.Err
         .resolve_state = try gpa.alloc(State, node_count),
         .statics = try gpa.alloc(StaticSlot, node_count),
         .container_of = try gpa.alloc(Node.Index, node_count),
+        .lambda_of = try gpa.alloc(Node.Index, node_count),
         .library_fallback = try .initEmpty(gpa, node_count),
     };
     defer a.deinit();
@@ -85,7 +89,7 @@ pub fn analyze(gpa: Allocator, tree: *const Ast, options: Options) Allocator.Err
     // they keep this marker and are skipped.
     @memset(a.container_of, unreached);
 
-    try a.collect(0, 0);
+    try a.collect(0, 0, 0);
     try a.checkRootCollisions();
 
     const tags = tree.nodes.items(.tag);
@@ -124,7 +128,7 @@ pub fn renderError(sema: Sema, err: Error, w: *Writer) Writer.Error!void {
         .unknown_name => try w.print("unknown name '{s}'", .{name}),
         .unknown_library => try w.print("unknown library '{s}'", .{name}),
         .unknown_member => try w.print("no field or member named '{s}'", .{name}),
-        .no_members => try w.print("{s} has no field '{s}'", .{ err.kind, name }),
+        .no_members => try w.print("{s} has no field or method '{s}'", .{ err.kind, name }),
         .unknown_unit => try w.print("unknown unit '{s}', bind it with 'use {s}: ...'", .{ name, name }),
         .not_a_unit => try w.print("'{s}' is not a unit", .{name}),
         .duplicate_field => try w.print("duplicate field '{s}'", .{name}),
@@ -148,8 +152,8 @@ const Static = union(enum) {
     library: *const Library,
     /// A library member that isn't a library (function, unit, constant).
     member: *const Library.Member,
-    /// A literal that has no fields. Payload: kind name for messages.
-    value: []const u8,
+    /// A literal: the kind name for messages, and which methods it has.
+    value: struct { kind: []const u8, methods: ?methods.Receiver = null },
 };
 
 const StaticSlot = union(enum) {
@@ -174,6 +178,8 @@ const Analyzer = struct {
     statics: []StaticSlot,
     /// The object (or root, 0) each node is in.
     container_of: []Node.Index,
+    /// The innermost lambda each node is in (0 for none).
+    lambda_of: []Node.Index,
     /// Identifiers that start a `use a.b` expression path. They may name a
     /// library directly.
     library_fallback: std.DynamicBitSetUnmanaged,
@@ -190,6 +196,7 @@ const Analyzer = struct {
         a.errors.deinit(a.gpa);
         a.library_fallback.deinit(a.gpa);
         a.gpa.free(a.container_of);
+        a.gpa.free(a.lambda_of);
         a.gpa.free(a.statics);
         a.gpa.free(a.resolve_state);
     }
@@ -212,9 +219,11 @@ const Analyzer = struct {
 
     // -- Pass 1: containers and scopes ---------------------------------------
 
-    fn collect(a: *Analyzer, node: Node.Index, container: Node.Index) Allocator.Error!void {
+    fn collect(a: *Analyzer, node: Node.Index, container: Node.Index, lambda: Node.Index) Allocator.Error!void {
         const tag = a.tree.nodes.items(.tag)[node];
         a.container_of[node] = container;
+        a.lambda_of[node] = lambda;
+        const inner_lambda = if (tag == .lambda or tag == .lambda_variadic) node else lambda;
 
         var inner = container;
         switch (tag) {
@@ -240,7 +249,7 @@ const Analyzer = struct {
         }
 
         var it = a.tree.children(node);
-        while (it.next()) |child| try a.collect(child, inner);
+        while (it.next()) |child| try a.collect(child, inner, inner_lambda);
     }
 
     fn buildScope(a: *Analyzer, container: Node.Index, items: []const Node.Index) Allocator.Error!void {
@@ -325,6 +334,14 @@ const Analyzer = struct {
         switch (a.tree.nodes.items(.tag)[node]) {
             .identifier => {
                 const name = a.nameOf(main_token);
+                // Parameters of enclosing lambdas come first.
+                var lambda = a.lambda_of[node];
+                while (lambda != 0) : (lambda = a.lambda_of[lambda]) {
+                    const params = a.tree.extraData(a.data(lambda).lhs, Node.Lambda);
+                    for (a.tree.extraRange(params.params_start, params.params_end)) |param| {
+                        if (std.mem.eql(u8, a.nameOf(a.mainToken(param)), name)) return .{ .param = param };
+                    }
+                }
                 if (a.lookup(name, a.container_of[node])) |target| return target;
                 if (a.library_fallback.isSet(node)) {
                     if (a.findLibrary(name)) |lib| return .{ .library = lib };
@@ -361,6 +378,7 @@ const Analyzer = struct {
             .object => |object| {
                 // `use` bindings are private and can't be reached from outside.
                 if (a.scopes.getPtr(object).?.fields.get(name)) |field| return .{ .field = field };
+                if (methods.find(.object, name) != null) return .none;
                 try a.fail(.unknown_member, name_token);
                 return .none;
             },
@@ -375,12 +393,15 @@ const Analyzer = struct {
                 switch (m.value) {
                     // Constant objects are checked at runtime.
                     .object => {},
-                    else => try a.errors.append(a.gpa, .{ .tag = .no_members, .token = name_token, .kind = m.value.kindName() }),
+                    else => if (methods.receiverOf(m.value) == null or methods.find(methods.receiverOf(m.value).?, name) == null) {
+                        try a.errors.append(a.gpa, .{ .tag = .no_members, .token = name_token, .kind = m.value.kindName() });
+                    },
                 }
                 return .none;
             },
-            .value => |kind| {
-                try a.errors.append(a.gpa, .{ .tag = .no_members, .token = name_token, .kind = kind });
+            .value => |v| {
+                if (v.methods) |receiver| if (methods.find(receiver, name) != null) return .none;
+                try a.errors.append(a.gpa, .{ .tag = .no_members, .token = name_token, .kind = v.kind });
                 return .none;
             },
         }
@@ -391,19 +412,19 @@ const Analyzer = struct {
             .object => .{ .object = node },
             .identifier, .field_access => a.staticOfTarget(try a.resolve(node)),
             .use_expr, .grouped_expression => a.staticOfExpr(a.data(node).lhs),
-            .number_literal => .{ .value = "a number" },
-            .unit_literal => .{ .value = "a quantity" },
-            .string, .multiline_string, .raw_string => .{ .value = "a string" },
-            .list => .{ .value = "a list" },
-            .bool_literal => .{ .value = "a bool" },
-            .null_literal => .{ .value = "null" },
+            .number_literal => .{ .value = .{ .kind = "a number" } },
+            .unit_literal => .{ .value = .{ .kind = "a quantity" } },
+            .string, .multiline_string, .raw_string => .{ .value = .{ .kind = "a string", .methods = .string } },
+            .list => .{ .value = .{ .kind = "a list", .methods = .list } },
+            .bool_literal => .{ .value = .{ .kind = "a bool" } },
+            .null_literal => .{ .value = .{ .kind = "null" } },
             else => .dynamic,
         };
     }
 
     fn staticOfTarget(a: *Analyzer, target: Target) Allocator.Error!Static {
         return switch (target) {
-            .none => .dynamic,
+            .none, .param => .dynamic,
             .field, .use => |decl| a.staticOfDecl(decl),
             .member => |m| if (m.value == .library) .{ .library = m.value.library } else .{ .member = m },
             .library => |lib| .{ .library = lib },
@@ -491,6 +512,7 @@ fn testTarget(source: [:0]const u8, expected: []const u8) !void {
         .use => |u| r.tree.tokenSlice(main_tokens[u] + 1),
         .member => |m| m.doc,
         .library => |l| l.doc,
+        .param => |p| r.tree.tokenSlice(main_tokens[p]),
         .none => "<none>",
     };
     try testing.expectEqualStrings(expected, name);
@@ -533,7 +555,9 @@ test "libraries" {
 
 test "fields of values that have none" {
     try testErrors("a: 1, b: a.x", &.{.no_members});
-    try testErrors("a: \"s\", b: a.len", &.{.no_members});
+    try testErrors("a: \"s\", b: a.nope", &.{.no_members});
+    // Lists, strings and objects have methods.
+    try testErrors("a: \"s\", b: a.len, c: [1].map, d{}, e: d.keys", &.{});
     try testErrors("use std, a: std.math.pi.x", &.{.no_members});
     // Runtime values are not checked here.
     try testErrors("use std, a: std.math.pow(1, 2).x", &.{});
