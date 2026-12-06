@@ -90,6 +90,9 @@ pub const Analysis = struct {
     schema: ?*const Type,
     /// The libraries the document was resolved with.
     libraries: []const Library.Named,
+    /// The files the configuration names (normalized paths, also files that
+    /// couldn't be read). Editors re-analyze the document when one changes.
+    dependencies: []const []const u8,
     /// Problems with what `std.config` names (unreadable or invalid files).
     config_errors: []const Message,
     /// Problems found by checking the document against the schema.
@@ -140,6 +143,7 @@ pub fn analyze(arena: Allocator, source: [:0]const u8, options_in: Options) Allo
         .schema = options.schema orelse config.schema,
         .libraries = libraries,
         .config_errors = config.errors.items,
+        .dependencies = config.dependencies.items,
         .schema_issues = &.{},
         .checked = null,
     };
@@ -222,6 +226,7 @@ const Config = struct {
     schema: ?*const Type = null,
     libraries: std.ArrayList(Library.Named) = .empty,
     errors: std.ArrayList(Message) = .empty,
+    dependencies: std.ArrayList([]const u8) = .empty,
     /// `types` and `lib` for schema and library files, created on first use.
     builtins: ?struct { types: *Library, lib: *Library } = null,
 
@@ -262,6 +267,7 @@ const Config = struct {
             return null;
         };
         const full = if (std.fs.path.isAbsolute(path)) path else try std.fs.path.join(c.arena, &.{ c.options.base_dir, path });
+        try c.dependencies.append(c.arena, try std.fs.path.resolveAlloc(c.arena, &.{full}));
         const source = files.read(files.context, c.arena, full) catch |err| {
             try c.fail(token, "cannot read '{s}': {t}", .{ full, err });
             return null;
@@ -483,6 +489,8 @@ test "the showcase file with its config, library and schema" {
     const result = try analyze(arena.allocator(), @embedFile("test.sdn"), .{
         .libraries = &.{.{ .name = "std", .library = &std_lib }},
         .files = memory.files(),
+        // `lib.screen` runs `echo`.
+        .io = testing.io,
     });
     const tree = result.tree;
     for (result.config_errors) |err| std.debug.print("config: {s}\n", .{err.text});
@@ -507,6 +515,6 @@ test "the showcase file with its config, library and schema" {
     try testing.expectEqualStrings("ambient", field(app, "theme").string);
     try testing.expectEqualStrings("showcase is released under the \"MIT License\"\nCopyright (c) 2026, costs $0", field(app, "license").string);
     try testing.expectEqual(@as(usize, 4), field(root, "matrix").list.len);
-    // `lib.screen` is declared without `run`: only known when the program runs.
-    try testing.expect(field(root, "screen") == .unknown);
+    // `lib.screen` runs `echo` with the object as JSON.
+    try testing.expect(std.mem.startsWith(u8, field(root, "screen").string, "Hi,  {"));
 }

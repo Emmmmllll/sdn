@@ -10,6 +10,8 @@ const usage =
     \\Commands:
     \\  check <file>      Report syntax, name and evaluation errors
     \\  fmt <file>        Format a file in place
+    \\  lib <name>        Write a library (std, types, lib, or one from the
+    \\                    library options) as a library file
     \\  lsp               Run the language server on stdin/stdout
     \\                    (needs a build with -Dlsp=true)
     \\  convert <file>    Convert between SDN, JSON and ZON
@@ -25,7 +27,7 @@ const usage =
     \\  --to sdn|json|zon     Output format (default: json for SDN, sdn otherwise)
     \\  -o <file>             Write to a file instead of stdout
     \\
-    \\Library options (check, convert, lsp):
+    \\Library options (check, convert, lib, lsp):
     \\  --set <path>=<value>    Set a library member to an SDN value,
     \\                          e.g. --set std.os.theme='"dark"'
     \\  --cmd <path>=<command>  Make a library member a function that runs a
@@ -41,7 +43,7 @@ const usage =
     \\
 ;
 
-const Command = enum { tokens, ast, check, fmt, convert, lsp };
+const Command = enum { tokens, ast, check, fmt, convert, lib, lsp };
 const Format = sdn.convert.Format;
 
 const Options = struct {
@@ -82,6 +84,33 @@ pub fn main(init: std.process.Init) !void {
     }
     const options = try parseArgs(arena, args);
 
+    if (options.command == .lib) {
+        const libraries = try buildLibraries(arena, io, init.environ_map, options);
+        // The builtins for schema and library files can be written too.
+        const types_lib = try arena.create(sdn.Library);
+        types_lib.* = try sdn.createTypesLibrary(arena);
+        const lib_state = try arena.create(sdn.libfile.Lib);
+        lib_state.* = .{ .io = io };
+        const lib_lib = try arena.create(sdn.Library);
+        lib_lib.* = try lib_state.library(arena);
+        var all: std.ArrayList(sdn.Library.Named) = .empty;
+        try all.appendSlice(arena, libraries);
+        try all.appendSlice(arena, &.{ .{ .name = "types", .library = types_lib }, .{ .name = "lib", .library = lib_lib } });
+
+        const name = options.path;
+        const lib = for (all.items) |named| {
+            if (std.mem.eql(u8, named.name, name)) break named.library;
+        } else fatal("unknown library '{s}'", .{name});
+        const result = try sdn.libgen.generate(arena, name, lib);
+        if (options.output) |output| {
+            Io.Dir.cwd().writeFile(io, .{ .sub_path = output, .data = result.text }) catch |err|
+                fatal("cannot write '{s}': {t}", .{ output, err });
+        } else {
+            try out.writeAll(result.text);
+        }
+        return;
+    }
+
     if (options.command == .lsp) {
         if (comptime build_options.lsp) {
             const setup = try buildSetup(arena, io, init.environ_map, options);
@@ -104,7 +133,7 @@ pub fn main(init: std.process.Init) !void {
     defer err_out.flush() catch {};
 
     switch (options.command) {
-        .lsp => unreachable,
+        .lsp, .lib => unreachable,
         .tokens => try dumpTokens(out, source),
         .ast => {
             var tree = try sdn.Ast.parse(arena, source);

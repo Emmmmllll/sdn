@@ -47,6 +47,14 @@ pub const Completion = struct {
     documentation: []const u8 = "",
     /// What to insert, if not the label.
     insert_text: ?[]const u8 = null,
+    /// `insert_text` is a snippet: `$0` marks where the cursor goes.
+    snippet: bool = false,
+    /// What the editor matches the typed text against, if not the label.
+    filter_text: ?[]const u8 = null,
+    /// The typed text this completion replaces.
+    replace: ?Loc = null,
+    /// Text inserted elsewhere, e.g. `use std` for `std.math.max`.
+    import: ?struct { offset: usize, text: []const u8 } = null,
 
     pub const Kind = enum { field, variable, module, function, unit, constant, keyword, enum_member };
 };
@@ -66,6 +74,8 @@ pub const Document = struct {
     schema: ?*const Type = null,
     /// Problems with what `std.config` names.
     config_errors: []const analysis.Message = &.{},
+    /// The schema and library files the document's configuration names.
+    dependencies: []const []const u8 = &.{},
     /// Problems found by checking the document against its schema.
     schema_issues: []const schema.Issue = &.{},
     /// The parent of each node reachable from the root.
@@ -102,6 +112,7 @@ pub const Document = struct {
         doc.libraries = result.libraries;
         doc.schema = result.schema;
         doc.config_errors = result.config_errors;
+        doc.dependencies = result.dependencies;
         doc.schema_issues = result.schema_issues;
 
         doc.parents = try a.alloc(Node.Index, doc.tree.nodes.len);
@@ -210,13 +221,13 @@ pub const Document = struct {
                     },
                     .call_object => {
                         if (doc.data(parent).rhs != n) return null;
-                        break doc.paramType(doc.data(parent).lhs, 0) orelse return null;
+                        break try doc.paramType(arena, doc.data(parent).lhs, 0) orelse return null;
                     },
                     .call => {
                         const call = doc.tree.extraData(doc.data(parent).rhs, Node.Call);
                         const args = doc.tree.extraRange(call.args_start, call.args_end);
                         const index = std.mem.indexOfScalar(Node.Index, args, n) orelse return null;
-                        break doc.paramType(doc.data(parent).lhs, index) orelse return null;
+                        break try doc.paramType(arena, doc.data(parent).lhs, index) orelse return null;
                     },
                     else => return null,
                 },
@@ -227,14 +238,27 @@ pub const Document = struct {
         return typeAt(base, reversed.items);
     }
 
-    /// The type of parameter `index` of the function `callee` names.
-    fn paramType(doc: *const Document, callee: Node.Index, index: usize) ?*const Type {
-        const function = doc.calleeFunction(callee) orelse return null;
-        const params = function.params orelse return null;
-        return if (index < params.len) params[index] else null;
+    /// The type of parameter `index` of what `callee` names: a function's
+    /// parameter, or the options when refining a type (`types.int{ ... }`).
+    fn paramType(doc: *const Document, arena: Allocator, callee: Node.Index, index: usize) Allocator.Error!?*const Type {
+        const value = doc.calleeValue(callee) orelse return null;
+        switch (value) {
+            .function => |function| {
+                const params = function.params orelse return null;
+                return if (index < params.len) params[index] else null;
+            },
+            .type => |t| return if (index == 0) try schema.refineOptions(arena, t) else null,
+            else => return null,
+        }
     }
 
     fn calleeFunction(doc: *const Document, callee: Node.Index) ?*const @import("Value.zig").Function {
+        const value = doc.calleeValue(callee) orelse return null;
+        return if (value == .function) value.function else null;
+    }
+
+    /// The value a callee names, as far as it is known without running.
+    fn calleeValue(doc: *const Document, callee: Node.Index) ?Value {
         const value: Value = switch (doc.sema.targets[callee]) {
             .member => |m| m.value,
             .library => |lib| .{ .library = lib },
@@ -244,8 +268,7 @@ pub const Document = struct {
             },
             .none => return null,
         };
-        const resolved = value.resolved();
-        return if (resolved == .function) resolved.function else null;
+        return value.resolved();
     }
 
     /// The type at `path` below `base`.
@@ -254,12 +277,7 @@ pub const Document = struct {
         for (path) |segment| {
             t = unwrapOptional(t);
             t = switch (segment) {
-                .field => |name| switch (t.kind) {
-                    .@"struct", .@"union" => |fields| for (fields) |f| {
-                        if (std.mem.eql(u8, f.name, name)) break f.type;
-                    } else return null,
-                    else => return null,
-                },
+                .field => |name| fieldType(t, name) orelse return null,
                 .index => switch (t.kind) {
                     .list => |element| element,
                     else => return null,
@@ -273,6 +291,17 @@ pub const Document = struct {
         return switch (t.kind) {
             .optional => |inner| inner,
             else => t,
+        };
+    }
+
+    /// The type of field `name` in an object of type `t`.
+    fn fieldType(t: *const Type, name: []const u8) ?*const Type {
+        return switch (unwrapOptional(t).kind) {
+            .@"struct", .@"union" => |fields| for (fields) |f| {
+                if (std.mem.eql(u8, f.name, name)) break f.type;
+            } else null,
+            .map => |element| element,
+            else => null,
         };
     }
 
@@ -564,18 +593,98 @@ pub const Document = struct {
 
     // -- Definition ---------------------------------------------------------------
 
-    /// Where the name at `offset` is declared, if it is declared in the document.
-    pub fn definition(doc: *const Document, offset: usize) ?Loc {
+    pub const Definition = union(enum) {
+        /// In this document.
+        local: Loc,
+        /// In a library file.
+        file: struct { path: []const u8, location: ?Library.Location },
+        /// In a library without a file; `libgen` can write it. `library` is
+        /// the top-level library's name, `member` the dotted path inside it
+        /// ("" for the library itself).
+        generated: struct { library: []const u8, member: []const u8 },
+    };
+
+    /// Where the name at `offset` is declared.
+    pub fn definition(doc: *const Document, arena: Allocator, offset: usize) Allocator.Error!?Definition {
         const token = doc.tokenAt(offset) orelse return null;
         const node = doc.token_nodes[token];
         if (node == 0) return null;
         return switch (doc.tag(node)) {
+            // `use name` imports a library: its name leads to the library.
+            .use => if (doc.data(node).lhs == 0) doc.libraryDefinition(arena, doc.findLibraryNamed(doc.tree.identifierName(token)) orelse return null) else null,
             .identifier, .field_access, .unit_literal => switch (doc.sema.targets[node]) {
-                .field, .use => |decl| doc.tokenLoc(doc.declName(decl)),
-                else => null,
+                .field => |decl| .{ .local = doc.tokenLoc(doc.declName(decl)) },
+                .use => |decl| if (doc.data(decl).lhs == 0 and doc.tag(node) == .identifier)
+                    // `std` in `std.math`: the library itself.
+                    doc.libraryDefinition(arena, doc.findLibraryNamed(doc.tree.identifierName(doc.declName(decl))) orelse return null)
+                else
+                    .{ .local = doc.tokenLoc(doc.declName(decl)) },
+                .member => |m| doc.memberDefinition(arena, m),
+                .library => |lib| doc.libraryDefinition(arena, lib),
+                .none => null,
             },
             else => null,
         };
+    }
+
+    fn findLibraryNamed(doc: *const Document, name: []const u8) ?*const Library {
+        for (doc.libraries) |lib| if (std.mem.eql(u8, lib.name, name)) return lib.library;
+        return null;
+    }
+
+    /// Where a member (or nested library) lives: its top-level library, the
+    /// path inside it and the library that holds it.
+    const Found = struct { top: []const u8, path: []const u8, owner: *const Library };
+
+    fn find(doc: *const Document, arena: Allocator, member: ?*const Library.Member, library: ?*const Library) Allocator.Error!?Found {
+        var path: std.ArrayList([]const u8) = .empty;
+        for (doc.libraries) |top| {
+            if (library != null and top.library == library.?) return .{ .top = top.name, .path = "", .owner = top.library };
+            if (try search(arena, top.library, member, library, &path, 0)) |owner| {
+                return .{ .top = top.name, .path = try std.mem.join(arena, ".", path.items), .owner = owner };
+            }
+        }
+        return null;
+    }
+
+    fn search(
+        arena: Allocator,
+        lib: *const Library,
+        member: ?*const Library.Member,
+        library: ?*const Library,
+        path: *std.ArrayList([]const u8),
+        depth: usize,
+    ) Allocator.Error!?*const Library {
+        if (depth > 16) return null;
+        for (lib.members.keys(), lib.members.values()) |name, *m| {
+            try path.append(arena, name);
+            if (member != null and m == member.?) return lib;
+            if (m.value == .library) {
+                if (library != null and m.value.library == library.?) return lib;
+                if (try search(arena, m.value.library, member, library, path, depth + 1)) |owner| return owner;
+            }
+            _ = path.pop();
+        }
+        return null;
+    }
+
+    fn memberDefinition(doc: *const Document, arena: Allocator, member: *const Library.Member) Allocator.Error!?Definition {
+        const found = try doc.find(arena, member, null) orelse return null;
+        if (found.owner.source_path) |path| return .{ .file = .{ .path = path, .location = member.location } };
+        return .{ .generated = .{ .library = found.top, .member = found.path } };
+    }
+
+    fn libraryDefinition(doc: *const Document, arena: Allocator, library: *const Library) Allocator.Error!?Definition {
+        const found = try doc.find(arena, null, library) orelse return null;
+        if (library.source_path) |path| {
+            // A nested library: its name in the owner's file.
+            if (found.path.len != 0) {
+                const last = if (std.mem.lastIndexOfScalar(u8, found.path, '.')) |dot| found.path[dot + 1 ..] else found.path;
+                if (found.owner.get(last)) |m| return .{ .file = .{ .path = path, .location = m.location } };
+            }
+            return .{ .file = .{ .path = path, .location = null } };
+        }
+        return .{ .generated = .{ .library = found.top, .member = found.path } };
     }
 
     // -- Completion ---------------------------------------------------------------
@@ -618,6 +727,8 @@ pub const Document = struct {
         if (path.len != 0 and (path[0] == '.' or std.ascii.isDigit(path[0]))) return list.items;
         const last_dot = std.mem.lastIndexOfScalar(u8, path, '.') orelse {
             try doc.topLevelCompletions(arena, &list);
+            // Longer paths ending in what was typed: `m` -> `value.max`, `std.math.max`.
+            if (path.len != 0) try doc.pathCompletions(arena, path, .{ .start = start, .end = end }, &list);
             return list.items;
         };
 
@@ -626,6 +737,153 @@ pub const Document = struct {
         while (segments.next()) |name| place = doc.memberPlace(place, name, 0);
         try doc.memberCompletions(arena, place, &list);
         return list.items;
+    }
+
+    /// Paths of two or more names whose last name starts with `prefix`:
+    /// fields of the document's objects and members of libraries. Libraries
+    /// that aren't imported yet get a `use` added.
+    fn pathCompletions(doc: *const Document, arena: Allocator, prefix: []const u8, replace: Loc, list: *std.ArrayList(Completion)) Allocator.Error!void {
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var path: std.ArrayList([]const u8) = .empty;
+
+        // The document: root fields and root `use` bindings, through object
+        // literals, and aliases like `use math: std.math` (`math.max`).
+        for (doc.tree.rootItems()) |item| {
+            const tag_ = doc.tag(item);
+            if (tag_ != .field and tag_ != .use) continue;
+            const value = doc.data(item).lhs;
+            if (value == 0) continue;
+            try path.append(arena, doc.tree.identifierName(doc.declName(item)));
+            defer _ = path.pop();
+            if (doc.tag(value) == .object) {
+                try doc.objectPaths(arena, value, prefix, replace, &path, &seen, list);
+            } else if (tag_ == .use) switch (doc.resolvePlace(.{ .decl = item }, 0)) {
+                .object => |object| try doc.objectPaths(arena, object, prefix, replace, &path, &seen, list),
+                .library => |lib| try libraryPaths(arena, lib, prefix, replace, &path, &seen, list, null, 0),
+                else => {},
+            };
+        }
+
+        // Libraries, imported or not.
+        const import = doc.importOffset();
+        for (doc.libraries) |lib| {
+            const imported = for (doc.tree.rootItems()) |item| {
+                if (doc.tag(item) == .use and doc.data(item).lhs == 0 and
+                    std.mem.eql(u8, doc.tree.identifierName(doc.declName(item)), lib.name)) break true;
+            } else false;
+            const import_text: ?[]const u8 = if (imported) null else blk: {
+                const needs_newline = import == doc.source.len and doc.source.len != 0 and doc.source[doc.source.len - 1] != '\n';
+                break :blk try std.fmt.allocPrint(arena, "{s}use {s}\n", .{ if (needs_newline) "\n" else "", lib.name });
+            };
+            try path.append(arena, lib.name);
+            defer _ = path.pop();
+            try libraryPaths(arena, lib.library, prefix, replace, &path, &seen, list, if (import_text) |t| .{ .offset = import, .text = t } else null, 0);
+        }
+    }
+
+    fn objectPaths(
+        doc: *const Document,
+        arena: Allocator,
+        object: Node.Index,
+        prefix: []const u8,
+        replace: Loc,
+        path: *std.ArrayList([]const u8),
+        seen: *std.StringHashMapUnmanaged(void),
+        list: *std.ArrayList(Completion),
+    ) Allocator.Error!void {
+        if (path.items.len > 8) return;
+        for (doc.tree.containerItems(object)) |item| {
+            // `use` bindings inside objects are private.
+            if (doc.tag(item) != .field) continue;
+            const name = doc.tree.identifierName(doc.mainToken(item));
+            try path.append(arena, name);
+            defer _ = path.pop();
+            if (startsWithIgnoreCase(name, prefix)) {
+                const full = try std.mem.join(arena, ".", path.items);
+                if (!(try seen.getOrPut(arena, full)).found_existing) {
+                    var completion = try doc.declCompletion(arena, item);
+                    completion.label = full;
+                    completion.filter_text = name;
+                    completion.replace = replace;
+                    completion.insert_text = full;
+                    // A field holding a function is called.
+                    if (completion.snippet) if (doc.result) |result| if (result.declValue(item)) |value| {
+                        completion.insert_text = try callInsert(arena, full, value.resolved().function);
+                    };
+                    try list.append(arena, completion);
+                }
+            }
+            const value = doc.data(item).lhs;
+            if (doc.tag(value) == .object) try doc.objectPaths(arena, value, prefix, replace, path, seen, list);
+        }
+    }
+
+    fn libraryPaths(
+        arena: Allocator,
+        lib: *const Library,
+        prefix: []const u8,
+        replace: Loc,
+        path: *std.ArrayList([]const u8),
+        seen: *std.StringHashMapUnmanaged(void),
+        list: *std.ArrayList(Completion),
+        import: @FieldType(Completion, "import"),
+        depth: usize,
+    ) Allocator.Error!void {
+        if (depth > 8) return;
+        for (lib.members.keys(), lib.members.values()) |name, member| {
+            try path.append(arena, name);
+            defer _ = path.pop();
+            if (startsWithIgnoreCase(name, prefix)) {
+                const full = try std.mem.join(arena, ".", path.items);
+                if (!(try seen.getOrPut(arena, full)).found_existing) {
+                    try list.append(arena, .{
+                        .label = full,
+                        .kind = switch (member.value) {
+                            .function => .function,
+                            .library => .module,
+                            .unit => .unit,
+                            else => .constant,
+                        },
+                        .detail = member.value.kindName(),
+                        .documentation = member.doc,
+                        .filter_text = name,
+                        .replace = replace,
+                        .insert_text = if (member.value == .function) try callInsert(arena, full, member.value.function) else full,
+                        .snippet = member.value == .function,
+                        .import = import,
+                    });
+                }
+            }
+            if (member.value == .library) try libraryPaths(arena, member.value.library, prefix, replace, path, seen, list, import, depth + 1);
+        }
+    }
+
+    /// Where a new `use name` goes: after the last `use name` import, else
+    /// before the first `use` directive (`use std.config{ ... }`), else after
+    /// the `//!` doc comments.
+    fn importOffset(doc: *const Document) usize {
+        var last_import: ?Node.Index = null;
+        var first_directive: ?Node.Index = null;
+        for (doc.tree.rootItems()) |item| switch (doc.tag(item)) {
+            .use => if (doc.data(item).lhs == 0) {
+                last_import = item;
+            },
+            .use_directive => if (first_directive == null) {
+                first_directive = item;
+            },
+            else => {},
+        };
+        if (last_import) |item| return lineEnd(doc.source, doc.tokenLoc(doc.tree.lastToken(item)).end);
+        if (first_directive) |item| {
+            const first = doc.tree.firstDocComment(item) orelse doc.tree.firstToken(item);
+            return lineStart(doc.source, doc.tokenLoc(first).start);
+        }
+        var token: TokenIndex = 0;
+        var offset: usize = 0;
+        while (doc.tree.tokenTag(token) == .container_doc_comment) : (token += 1) {
+            offset = lineEnd(doc.source, doc.tokenLoc(token).end);
+        }
+        return offset;
     }
 
     /// Fields of the schema type of `container` that it doesn't have yet.
@@ -645,7 +903,8 @@ pub const Document = struct {
                 .kind = .field,
                 .detail = schema.describe(f.type),
                 .documentation = f.doc,
-                .insert_text = try std.fmt.allocPrint(arena, "{s}{s}", .{ f.name, if (is_object) "{" else ": " }),
+                .insert_text = if (is_object) try std.fmt.allocPrint(arena, "{s}{{$0}}", .{try snippetEscape(arena, f.name)}) else try std.fmt.allocPrint(arena, "{s}: ", .{f.name}),
+                .snippet = is_object,
             });
         }
         return true;
@@ -654,10 +913,7 @@ pub const Document = struct {
     /// Values allowed for the field `name` in `container`: enum literals,
     /// union fields without payload, bools, null.
     fn valueCompletions(doc: *const Document, arena: Allocator, container: Node.Index, name: []const u8, has_dot: bool, list: *std.ArrayList(Completion)) Allocator.Error!void {
-        const fields = fieldsOf(try doc.expectedType(arena, container) orelse return) orelse return;
-        const t = for (fields) |f| {
-            if (std.mem.eql(u8, f.name, name)) break f.type;
-        } else return;
+        const t = fieldType(try doc.expectedType(arena, container) orelse return, name) orelse return;
         if (t.kind == .optional and !has_dot) try list.append(arena, .{ .label = "null", .kind = .keyword });
         const prefix = if (has_dot) "" else ".";
         switch (unwrapOptional(t).kind) {
@@ -671,6 +927,14 @@ pub const Document = struct {
                 try list.append(arena, .{ .label = "true", .kind = .keyword });
                 try list.append(arena, .{ .label = "false", .kind = .keyword });
             },
+            // `.file(...)`, `.shell(...)`
+            .decl => |d| for (d.options) |option| try list.append(arena, .{
+                .label = try std.fmt.allocPrint(arena, "{s}{s}", .{ prefix, option.name }),
+                .kind = .function,
+                .detail = schema.describe(t),
+                .documentation = option.doc,
+                .insert_text = try std.fmt.allocPrint(arena, "{s}{s}(", .{ prefix, option.name }),
+            }),
             else => {},
         }
     }
@@ -717,6 +981,7 @@ pub const Document = struct {
             .kind = if (is_use) .variable else .field,
             .detail = detail,
             .insert_text = insert,
+            .snippet = insert != null,
         };
     }
 
@@ -816,6 +1081,7 @@ pub const Document = struct {
                         .detail = member.value.kindName(),
                         .documentation = member.doc,
                         .insert_text = if (member.value == .function) try callInsert(arena, name, member.value.function) else null,
+                        .snippet = member.value == .function,
                     });
                 }
                 if (lib.value) |own| try doc.memberCompletions(arena, placeOfValue(own), list);
@@ -829,9 +1095,22 @@ pub const Document = struct {
 };
 
 /// How a function is called: `name{` if it takes a single object, else `name(`.
+/// A snippet with the closing bracket and the cursor before it:
+/// `name{$0}` if it takes a single object, else `name($0)`.
 fn callInsert(arena: Allocator, name: []const u8, function: *const @import("Value.zig").Function) Allocator.Error![]const u8 {
     const takes_object = if (function.params) |params| params.len == 1 and unwrapType(params[0]).kind == .@"struct" else false;
-    return std.fmt.allocPrint(arena, "{s}{s}", .{ name, if (takes_object) "{" else "(" });
+    return std.fmt.allocPrint(arena, "{s}{s}", .{ try snippetEscape(arena, name), if (takes_object) "{$0}" else "($0)" });
+}
+
+/// Escapes `$`, `}` and `\` for snippet text.
+fn snippetEscape(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    if (std.mem.indexOfAny(u8, text, "$}\\") == null) return text;
+    var out: std.ArrayList(u8) = .empty;
+    for (text) |c| {
+        if (c == '$' or c == '}' or c == '\\') try out.append(arena, '\\');
+        try out.append(arena, c);
+    }
+    return out.items;
 }
 
 fn unwrapType(t: *const Type) *const Type {
@@ -839,6 +1118,21 @@ fn unwrapType(t: *const Type) *const Type {
         .optional => |inner| inner,
         else => t,
     };
+}
+
+fn startsWithIgnoreCase(text: []const u8, prefix: []const u8) bool {
+    return text.len >= prefix.len and std.ascii.eqlIgnoreCase(text[0..prefix.len], prefix);
+}
+
+/// The offset after the newline that ends the line containing `offset`.
+fn lineEnd(source: []const u8, offset: usize) usize {
+    const newline = std.mem.indexOfScalarPos(u8, source, offset, '\n') orelse return source.len;
+    return newline + 1;
+}
+
+fn lineStart(source: []const u8, offset: usize) usize {
+    const newline = std.mem.lastIndexOfScalar(u8, source[0..offset], '\n') orelse return 0;
+    return newline + 1;
 }
 
 /// Whether `text` is empty or a plain name (letters, digits, `_`).
@@ -892,7 +1186,8 @@ pub fn writePreview(w: *std.Io.Writer, value: Value, depth: usize) std.Io.Writer
             if (f.returns) |r| try w.print(" -> {s}", .{schema.describe(r)});
         },
         .library => |lib| if (lib.value) |own| try writePreview(w, own, depth) else try w.writeAll("library"),
-        .unit => |u| try w.print("unit {s} ({s})", .{ u.name, u.dimension }),
+        // Units declared with `lib.unit` get their name only when the library is loaded.
+        .unit => |u| if (u.name.len != 0) try w.print("unit {s} ({s})", .{ u.name, u.dimension }) else try w.print("unit ({s})", .{u.dimension}),
         .decl_call => |call| try w.print(".{s}(…)", .{call.name}),
         .type => |t| try w.print("type: {s}", .{schema.describe(t)}),
         .unknown => |t| try w.print("{s} (known when the program runs)", .{schema.describe(t)}),
@@ -992,11 +1287,14 @@ test "hover and definition" {
     const a = t.arena.allocator();
     const ref = t.offsetOf("x: name") + 3;
     try testing.expectEqualStrings("```sdn\nname: \"sdn\"\n```\n\nThe name.\n", (try t.doc.hover(a, ref)).?);
-    const def = t.doc.definition(ref).?;
+    const def = (try t.doc.definition(a, ref)).?.local;
     try testing.expectEqualStrings("name", t.doc.source[def.start..def.end]);
     const pi = (try t.doc.hover(a, t.offsetOf("pi"))).?;
     try testing.expect(std.mem.startsWith(u8, pi, "```sdn\npi: 3.14159"));
-    try testing.expect(t.doc.definition(t.offsetOf("pi")) == null);
+    // `pi` lives in std, which has no file: it is generated.
+    const pi_def = (try t.doc.definition(a, t.offsetOf("pi"))).?.generated;
+    try testing.expectEqualStrings("std", pi_def.library);
+    try testing.expectEqualStrings("math.pi", pi_def.member);
 }
 
 test "completion" {
@@ -1149,19 +1447,129 @@ test "fields of builtin functions" {
     try testing.expect(std.mem.indexOf(u8, hover_text, "The result type.") != null);
     // Functions taking one object complete with `{`, others with `(`.
     const members = try labels(a, try doc.completions(a, std.mem.indexOf(u8, source, "lib.").? + 4));
-    try testing.expectEqualStrings("function{ unit{ namespace{ ", members);
+    try testing.expectEqualStrings("function{$0} unit{$0} namespace{$0} ", members);
+
+    // Refining a type: its options.
+    const refine_source = "use types\nport: types.int{  }\n";
+    const refine_doc = try Document.init(testing.allocator, refine_source, options);
+    defer refine_doc.deinit();
+    try testing.expectEqualStrings("default:  doc:  min:  max:  ", try labels(a, try refine_doc.completions(a, std.mem.indexOf(u8, refine_source, "int{ ").? + 5)));
+
+    // Values of a known type: `run: ` expects an Execution.
+    const run_source = "use lib\nf: lib.function{ run: }\n";
+    const run_doc = try Document.init(testing.allocator, run_source, options);
+    defer run_doc.deinit();
+    try testing.expect(std.mem.startsWith(u8, try labels(a, try run_doc.completions(a, std.mem.indexOf(u8, run_source, "run: ").? + 5)), "null .shell( "));
 
     // A document: the fields of `std.config{ ... }`.
     const config_source = "use std.config{  }\n";
     const config_doc = try Document.init(testing.allocator, config_source, options);
     defer config_doc.deinit();
     try testing.expectEqualStrings("schema:  libraries:  ", try labels(a, try config_doc.completions(a, "use std.config{ ".len)));
-    try testing.expect(std.mem.indexOf(u8, try labels(a, try config_doc.completions(a, "use std.".len)), "config{ ") != null);
+    try testing.expect(std.mem.indexOf(u8, try labels(a, try config_doc.completions(a, "use std.".len)), "config{$0} ") != null);
+    const libs_source = "use std.config{ schema: , libraries: { tools: } }\n";
+    const libs_doc = try Document.init(testing.allocator, libs_source, options);
+    defer libs_doc.deinit();
+    try testing.expect(std.mem.startsWith(u8, try labels(a, try libs_doc.completions(a, std.mem.indexOf(u8, libs_source, "schema: ").? + 8)), "null .file( "));
+    try testing.expect(std.mem.startsWith(u8, try labels(a, try libs_doc.completions(a, std.mem.indexOf(u8, libs_source, "tools: ").? + 7)), ".file( "));
 
     const math_source = "use std\nx: std.math.\n";
     const math_doc = try Document.init(testing.allocator, math_source, options);
     defer math_doc.deinit();
-    try testing.expect(std.mem.indexOf(u8, try labels(a, try math_doc.completions(a, math_source.len - 1)), "pow( ") != null);
+    try testing.expect(std.mem.indexOf(u8, try labels(a, try math_doc.completions(a, math_source.len - 1)), "pow($0) ") != null);
+}
+
+test "definitions in library files" {
+    var std_lib = try stdlib.createStdLibrary(testing.allocator, .{});
+    defer std_lib.deinit(testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const memory: analysis.MemoryFiles = .{ .entries = &.{
+        .{ "./tools.sdn", "use lib, use types\n\n/// Greets.\ngreet: lib.function{ params: [types.string] }\nunits{ px: lib.unit{ dimension: \"length\" } }" },
+    } };
+    const source = "use std.config{ libraries: { tools: .file(\"tools.sdn\") } }\nuse tools\nx: tools.greet\ny: tools.units.px\n";
+    const doc = try Document.init(testing.allocator, source, .{
+        .libraries = &.{.{ .name = "std", .library = &std_lib }},
+        .files = memory.files(),
+    });
+    defer doc.deinit();
+
+    const greet = (try doc.definition(a, std.mem.indexOf(u8, source, "greet").?)).?.file;
+    try testing.expectEqualStrings("./tools.sdn", greet.path);
+    try testing.expectEqual(@as(u32, 3), greet.location.?.line);
+    const px = (try doc.definition(a, std.mem.indexOf(u8, source, "px").?)).?.file;
+    try testing.expectEqual(@as(u32, 4), px.location.?.line);
+    try testing.expectEqual(@as(u32, 7), px.location.?.column);
+    // The library itself: the file.
+    const tools = (try doc.definition(a, std.mem.indexOf(u8, source, "use tools").? + 4)).?.file;
+    try testing.expect(tools.location == null);
+}
+
+test "paths to names anywhere" {
+    var std_lib = try stdlib.createStdLibrary(testing.allocator, .{});
+    defer std_lib.deinit(testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const options: Options = .{ .libraries = &.{.{ .name = "std", .library = &std_lib }} };
+    const find = struct {
+        fn find(items: []const Completion, label: []const u8) ?Completion {
+            for (items) |item| if (std.mem.eql(u8, item.label, label)) return item;
+            return null;
+        }
+    }.find;
+
+    const source =
+        \\//! Doc.
+        \\use std.config{}
+        \\value{
+        \\  max: 4,
+        \\}
+        \\data{
+        \\  val: m
+        \\}
+        \\
+    ;
+    const doc = try Document.init(testing.allocator, source, options);
+    defer doc.deinit();
+    const cursor = std.mem.indexOf(u8, source, "val: m").? + "val: m".len;
+    const items = try doc.completions(a, cursor);
+
+    const value_max = find(items, "value.max").?;
+    try testing.expectEqualStrings("max", value_max.filter_text.?);
+    try testing.expectEqualStrings("value.max", value_max.insert_text.?);
+    try testing.expect(value_max.import == null);
+    try testing.expectEqualStrings("m", source[value_max.replace.?.start..value_max.replace.?.end]);
+
+    // A library that isn't imported yet: `use std` goes before the directive.
+    const std_max = find(items, "std.math.max").?;
+    try testing.expectEqualStrings("std.math.max($0)", std_max.insert_text.?);
+    try testing.expect(std_max.snippet);
+    try testing.expectEqualStrings("use std\n", std_max.import.?.text);
+    try testing.expectEqual(std.mem.indexOf(u8, source, "use std.config").?, std_max.import.?.offset);
+    try testing.expect(find(items, "std.units.m") != null);
+
+    // After an existing import, and no import once it is there.
+    const imported_source = "use std\nuse x: 1\na: m\n";
+    const imported = try Document.init(testing.allocator, imported_source, options);
+    defer imported.deinit();
+    const imported_items = try imported.completions(a, imported_source.len - 1);
+    try testing.expect(find(imported_items, "std.math.max").?.import == null);
+
+    // Through an alias.
+    const alias_source = "use std\nuse math: std.math\na: ma\n";
+    const alias = try Document.init(testing.allocator, alias_source, options);
+    defer alias.deinit();
+    const alias_max = find(try alias.completions(a, alias_source.len - 1), "math.max").?;
+    try testing.expectEqualStrings("math.max($0)", alias_max.insert_text.?);
+    try testing.expect(alias_max.import == null);
+
+    const after_source = "//! Doc.\nuse lib0\na: m\n";
+    const after = try Document.init(testing.allocator, after_source, options);
+    defer after.deinit();
+    const after_max = find(try after.completions(a, after_source.len - 1), "std.math.max").?;
+    try testing.expectEqual(@as(usize, "//! Doc.\nuse lib0\n".len), after_max.import.?.offset);
 }
 
 test "documents being typed" {
@@ -1193,7 +1601,7 @@ test "showcase file analyzes" {
     // Hover over every byte must not crash.
     for (0..t.doc.source.len) |i| {
         _ = try t.doc.hover(a, i);
-        _ = t.doc.definition(i);
+        _ = try t.doc.definition(a, i);
         _ = try t.doc.completions(a, i);
     }
 }

@@ -68,14 +68,16 @@ const string_type: Type = .{ .kind = .string };
 const optional_string: Type = .{ .kind = .{ .optional = &string_type } };
 const float_type: Type = .{ .kind = .float };
 const optional_float: Type = .{ .kind = .{ .optional = &float_type } };
-const list_of_types: Type = .{ .kind = .{ .list = &any_type } };
+const list_of_types: Type = .{ .kind = .{ .list = schema.type_of_types } };
+const optional_type: Type = .{ .kind = .{ .optional = schema.type_of_types } };
 const optional_list: Type = .{ .kind = .{ .optional = &list_of_types } };
+const optional_execution: Type = .{ .kind = .{ .optional = &schema.execution } };
 
 const function_options: Type = .{ .kind = .{ .@"struct" = &.{
     .{ .name = "params", .type = &optional_list, .doc = "The parameter types, e.g. `[types.string, types.int]`. Default: none." },
-    .{ .name = "returns", .type = &optional_any, .doc = "The result type. Default: any value." },
+    .{ .name = "returns", .type = &optional_type, .doc = "The result type. Default: any value. `types.nothing` makes it a function that can only be called in a `use` directive." },
     .{ .name = "doc", .type = &optional_string, .doc = "The documentation. Default: the field's `///` comments." },
-    .{ .name = "run", .type = &optional_any, .doc = "How the function runs: a function value or `.shell(\"cmd\", .arg(0), ...)`. Without it, results are only known when the program runs." },
+    .{ .name = "run", .type = &optional_execution, .doc = "How the function runs: a function value or `.shell(\"cmd\", .arg(0), ...)`. Without it, results are only known when the program runs." },
 } } };
 const unit_options: Type = .{ .kind = .{ .@"struct" = &.{
     .{ .name = "dimension", .type = &string_type, .doc = "What the unit measures, e.g. `\"length\"`. Units of the same dimension convert into each other." },
@@ -194,6 +196,7 @@ fn callDeclared(ctx: *Context, args: []const Value) Error!Value {
         },
         .shell => |parts| try runShell(ctx, declared, parts, checked),
     };
+    if (declared.returns.kind == .nothing) return .null;
     return checkValue(ctx, result, declared.returns, "result", 0);
 }
 
@@ -226,6 +229,7 @@ fn runShell(ctx: *Context, declared: *const Declared, parts: []const Value, args
     const output = std.mem.trimEnd(u8, result.stdout, "\r\n");
     // Strings are taken as they are; other results are read as SDN values.
     switch (declared.returns.kind) {
+        .nothing => return .null,
         .string, .any => return .{ .string = output },
         else => return overrides.parseValue(ctx.arena, output) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
@@ -309,6 +313,37 @@ pub fn toLibrary(arena: Allocator, fields: []const Value.Field, own: ?Value, doc
     return lib;
 }
 
+/// Records where each member is declared, for go to definition.
+fn annotate(tree: *const Ast, lib: *Library, items: []const Ast.Node.Index, path: []const u8) void {
+    lib.source_path = path;
+    const tags = tree.nodes.items(.tag);
+    const datas = tree.nodes.items(.data);
+    const main_tokens = tree.nodes.items(.main_token);
+    for (items) |item| {
+        if (tags[item] != .field) continue;
+        const token = main_tokens[item];
+        const member = lib.members.getPtr(tree.identifierName(token)) orelse continue;
+        const loc = tree.tokenLocation(token);
+        const length: u32 = @intCast(tree.tokenSlice(token).len);
+        member.location = .{ .line = loc.line, .column = loc.column, .end_column = loc.column + length };
+
+        // Nested namespaces: a plain object, or `lib.namespace{ members{ ... } }`.
+        if (member.value != .library) continue;
+        const nested: *Library = @constCast(member.value.library);
+        var value = datas[item].lhs;
+        if (tags[value] == .call_object) {
+            const options = datas[value].rhs;
+            value = for (tree.containerItems(options)) |option| {
+                if (tags[option] == .field and std.mem.eql(u8, tree.identifierName(main_tokens[option]), "members")) break datas[option].lhs;
+            } else {
+                nested.source_path = path;
+                continue;
+            };
+        }
+        if (tags[value] == .object) annotate(tree, nested, tree.containerItems(value), path) else nested.source_path = path;
+    }
+}
+
 /// Parses, resolves and evaluates a library file. On failure, `message`
 /// says why, with `name:line:column`. The library lives in `arena`.
 pub fn load(
@@ -347,7 +382,9 @@ pub fn load(
         if (doc.items.len != 0) try doc.append(arena, '\n');
         try doc.appendSlice(arena, std.mem.trim(u8, tree.tokenSlice(t)["//!".len..], " "));
     }
-    return toLibrary(arena, root.object, null, doc.items);
+    const lib = try toLibrary(arena, root.object, null, doc.items);
+    annotate(tree, lib, tree.rootItems(), name);
+    return lib;
 }
 
 fn fail(arena: Allocator, tree: *const Ast, name: []const u8, token: Ast.TokenIndex, text: []const u8, message: *[]const u8) (Allocator.Error || error{InvalidLibrary}) {
@@ -477,6 +514,20 @@ test "arguments are checked" {
     try testing.expectEqual(@as(usize, 2), result.errors.len);
     try testing.expectEqualStrings("argument 1: expected a string, found an integer", result.errors[0].message);
     try testing.expectEqualStrings("expected 2 argument(s), found 1", result.errors[1].message);
+}
+
+test "functions that return nothing" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const tools = try env.loadLibrary(
+        \\use lib, use types
+        \\setup: lib.function{ returns: types.nothing, run: .shell("true") }
+    );
+    const ok = try env.run(tools, "use tools.setup(), a: 1");
+    try testing.expectEqual(@as(usize, 0), ok.errors.len);
+    const bad = try env.run(tools, "use tools, a: tools.setup()");
+    try testing.expectEqualStrings("'setup' returns nothing, it can only be used as `use tools.setup...`", bad.errors[0].message);
 }
 
 test "errors in library files" {

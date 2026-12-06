@@ -43,11 +43,16 @@ pub fn createTypesLibrary(gpa: Allocator) Allocator.Error!Library {
     try lib.put(gpa, "float", .{ .type = &float }, "A float. Integers are accepted and converted.");
     try lib.put(gpa, "number", .{ .type = &number }, "An integer or a float.");
     try lib.put(gpa, "void", .{ .type = &void_type }, "No value; for union fields without payload.");
+    try lib.put(gpa, "type", .{ .type = &type_type }, "A type, like `types.string`. For parameters that take types.");
+    try lib.put(gpa, "nothing", .{ .type = &nothing_type }, "No result: a function returning nothing can only be called in a `use` directive, like `use std.config{ ... }`.");
     try lib.put(gpa, "list", .{ .function = &list_fn }, "`list(T)`: a list of `T`.");
     try lib.put(gpa, "optional", .{ .function = &optional_fn }, "`optional(T)`: `T` or null. Missing fields are null.");
     try lib.put(gpa, "enum", .{ .function = &enum_fn }, "`enum(.a, .b)`: one of the enum literals.");
     try lib.put(gpa, "struct", .{ .function = &struct_fn }, "`struct{ name: T, ... }`: an object with these fields.");
     try lib.put(gpa, "union", .{ .function = &union_fn }, "`union{ a: T, b: types.void }`: an object with one of these fields, or `.b` for a field without payload.");
+    try lib.put(gpa, "map", .{ .function = &map_fn }, "`map(T)`: an object with any field names whose values are `T`.");
+    try lib.put(gpa, "DataSource", .{ .type = &data_source }, data_source.doc);
+    try lib.put(gpa, "Execution", .{ .type = &execution }, execution.doc);
     try lib.put(gpa, "quantity", .{ .function = &quantity_fn }, "`quantity{ unit: std.units.pt }` or `quantity{ dimension: \"length\" }`: a number with a unit, converted into `unit`.");
     return lib;
 }
@@ -62,9 +67,15 @@ const int: Type = .{ .kind = .{ .int = .{} } };
 const float: Type = .{ .kind = .float };
 const number: Type = .{ .kind = .number };
 const void_type: Type = .{ .kind = .void };
+const type_type: Type = .{ .kind = .type };
+const nothing_type: Type = .{ .kind = .nothing };
+/// `types.type` and `types.nothing`, for signatures of builtin functions.
+pub const type_of_types = &type_type;
+pub const nothing = &nothing_type;
 
-const list_fn: value_types.Function = .{ .call = makeList, .params = &.{&any}, .returns = &any };
-const optional_fn: value_types.Function = .{ .call = makeOptional, .params = &.{&any}, .returns = &any };
+const list_fn: value_types.Function = .{ .call = makeList, .params = &.{&type_type}, .returns = &type_type };
+const optional_fn: value_types.Function = .{ .call = makeOptional, .params = &.{&type_type}, .returns = &type_type };
+const map_fn: value_types.Function = .{ .call = makeMap, .params = &.{&type_type}, .returns = &type_type };
 const enum_fn: value_types.Function = .{ .call = makeEnum };
 const struct_fn: value_types.Function = .{ .call = makeStruct };
 const union_fn: value_types.Function = .{ .call = makeUnion };
@@ -98,6 +109,11 @@ fn newType(ctx: *Context, t: Type) Error!Value {
 fn makeList(ctx: *Context, args: []const Value) Error!Value {
     try ctx.expectArgs(args, 1);
     return newType(ctx, .{ .kind = .{ .list = try expectType(ctx, args[0]) } });
+}
+
+fn makeMap(ctx: *Context, args: []const Value) Error!Value {
+    try ctx.expectArgs(args, 1);
+    return newType(ctx, .{ .kind = .{ .map = try expectType(ctx, args[0]) } });
 }
 
 fn makeOptional(ctx: *Context, args: []const Value) Error!Value {
@@ -173,8 +189,27 @@ pub fn refine(ctx: *Context, base: *const Type, args: []const Value) Error!Value
     return newType(ctx, t);
 }
 
+/// The options of refining `t` (`T{ ... }`) as a struct type, for editors.
+pub fn refineOptions(arena: Allocator, t: *const Type) Allocator.Error!*const Type {
+    var fields: std.ArrayList(Type.Field) = .empty;
+    const optional_self = try arena.create(Type);
+    optional_self.* = .{ .kind = .{ .optional = t } };
+    try fields.append(arena, .{ .name = "default", .type = optional_self, .doc = "The value used when a field of this type is missing." });
+    try fields.append(arena, .{ .name = "doc", .type = &optional_string, .doc = "The documentation, shown by editors." });
+    if (t.kind == .int) {
+        try fields.append(arena, .{ .name = "min", .type = &optional_int, .doc = "The smallest allowed value." });
+        try fields.append(arena, .{ .name = "max", .type = &optional_int, .doc = "The largest allowed value." });
+    }
+    const result = try arena.create(Type);
+    result.* = .{ .kind = .{ .@"struct" = fields.items } };
+    return result;
+}
+
+const optional_int: Type = .{ .kind = .{ .optional = &int } };
+
 /// "an integer", "a list", ... for messages.
 pub fn describe(t: *const Type) []const u8 {
+    if (t.name.len != 0) return t.name;
     return switch (t.kind) {
         .any => "any value",
         .bool => "a bool",
@@ -189,8 +224,33 @@ pub fn describe(t: *const Type) []const u8 {
         .@"union" => "an object with one field",
         .quantity => "a quantity",
         .void => "no value",
+        .type => "a type",
+        .nothing => "nothing",
+        .decl => "a decl literal call",
+        .map => "an object",
     };
 }
+
+/// `.file("path")`: where data comes from.
+pub const data_source: Type = .{
+    .name = "DataSource",
+    .doc = "Where data comes from: `.file(\"path\")`.",
+    .kind = .{ .decl = .{ .options = &.{
+        .{ .name = "file", .params = &.{&string}, .doc = "A file, relative to the document that names it." },
+    } } },
+};
+
+/// `.shell(...)` or a function value: how a declared function runs.
+pub const execution: Type = .{
+    .name = "Execution",
+    .doc = "How a library function runs: `.shell(\"cmd\", .arg(0), ...)` or a function value (e.g. from another library).",
+    .kind = .{ .decl = .{
+        .options = &.{
+            .{ .name = "shell", .params = &.{&any}, .variadic = true, .doc = "Runs a command. Parts are strings, numbers or `.arg(n)` for the n-th argument; the output is the result." },
+        },
+        .other = &any,
+    } },
+};
 
 // ---------------------------------------------------------------------------
 // Schema files
@@ -405,6 +465,41 @@ const Checker = struct {
                 if (v == .null or (v == .object and v.object.len == 0)) return .null;
                 return c.mismatch(t, v);
             },
+            .type => return if (v == .type) v else c.mismatch(t, v),
+            .nothing => return .null,
+            .decl => |d| {
+                if (v == .decl_call) for (d.options) |option| {
+                    if (!std.mem.eql(u8, option.name, v.decl_call.name)) continue;
+                    const args = v.decl_call.args;
+                    const count_ok = if (option.variadic) args.len + 1 >= option.params.len else args.len == option.params.len;
+                    if (!count_ok) {
+                        try c.issue("'.{s}' expects {d} argument(s), found {d}", .{ option.name, option.params.len, args.len });
+                        return v;
+                    }
+                    for (args, 0..) |arg, i| {
+                        const param = option.params[@min(i, option.params.len - 1)];
+                        try c.path.append(c.arena, .{ .index = i });
+                        _ = try c.check(arg, param);
+                        _ = c.path.pop();
+                    }
+                    return v;
+                };
+                if (d.other) |other| return c.check(v, other);
+                var names: std.Io.Writer.Allocating = .init(c.arena);
+                for (d.options, 0..) |option, i| names.writer.print("{s}.{s}(...)", .{ if (i == 0) "" else " or ", option.name }) catch return error.OutOfMemory;
+                try c.issue("expected {s}, found {s}", .{ names.written(), v.kindName() });
+                return v;
+            },
+            .map => |element| {
+                if (v != .object) return c.mismatch(t, v);
+                const fields = try c.arena.alloc(Value.Field, v.object.len);
+                for (v.object, fields) |f, *out| {
+                    try c.path.append(c.arena, .{ .field = f.name });
+                    out.* = .{ .name = f.name, .value = try c.check(f.value, element), .doc = f.doc };
+                    _ = c.path.pop();
+                }
+                return .{ .object = fields };
+            },
         }
     }
 };
@@ -580,5 +675,8 @@ test "schema errors" {
     try testing.expectError(error.InvalidSchema, load(a, "use types, a: types.int{ step: 2 }", "s.sdn", env.libraries, &message));
     try testing.expectEqualStrings("s.sdn:1:15: 'step' is not an option of an integer", message);
     try testing.expectError(error.InvalidSchema, load(a, "use types\na: types.list(1)", "s.sdn", env.libraries, &message));
+    // `type` and `nothing` are types too.
+    const s = try env.schema("use types, a: types.list(types.type), b: types.nothing");
+    try testing.expect(s.kind.@"struct"[0].type.kind.list.kind == .type);
     try testing.expectEqualStrings("s.sdn:2:4: expected a type, found an integer", message);
 }

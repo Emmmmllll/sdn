@@ -320,7 +320,7 @@ fn writeJsonString(w: *Writer, s: []const u8) Writer.Error!void {
     try w.writeByte('"');
 }
 
-fn writeSdnString(w: *Writer, s: []const u8) Writer.Error!void {
+pub fn writeSdnString(w: *Writer, s: []const u8) Writer.Error!void {
     try w.writeByte('"');
     for (s) |c| switch (c) {
         '"' => try w.writeAll("\\\""),
@@ -336,7 +336,7 @@ fn writeSdnString(w: *Writer, s: []const u8) Writer.Error!void {
 }
 
 /// Writes a name as is, or as `@"..."` if it isn't a plain SDN name.
-fn writeSdnName(w: *Writer, name: []const u8) Writer.Error!void {
+pub fn writeSdnName(w: *Writer, name: []const u8) Writer.Error!void {
     if (isPlainName(name)) return w.writeAll(name);
     try w.print("@\"{s}\"", .{name});
 }
@@ -357,7 +357,7 @@ pub fn canWriteName(name: []const u8) bool {
 }
 
 /// Writes a float so it reads back as a float (`1.0`, not `1`).
-fn writeFloat(w: *Writer, f: f64) Writer.Error!void {
+pub fn writeFloat(w: *Writer, f: f64) Writer.Error!void {
     var buf: [64]u8 = undefined;
     const text = std.fmt.bufPrint(&buf, "{d}", .{f}) catch unreachable;
     try w.writeAll(text);

@@ -23,6 +23,9 @@ members: std.StringArrayHashMapUnmanaged(Member) = .empty,
 value: ?Value = null,
 /// Set when `value` is a function this library frees (see `namespace`).
 owns_value: bool = false,
+/// The library file this library was loaded from, if any. Editors jump
+/// there; libraries without a file can be written out with `libgen.zig`.
+source_path: ?[]const u8 = null,
 
 pub const Member = struct {
     value: Value,
@@ -30,6 +33,15 @@ pub const Member = struct {
     /// Set for libraries and functions created with `addLibrary` and
     /// `addFunction`, which this library frees.
     owned: bool = false,
+    /// Where the member is declared in `source_path`.
+    location: ?Location = null,
+};
+
+/// A position in a library file. 0-based; columns in bytes.
+pub const Location = struct {
+    line: u32,
+    column: u32,
+    end_column: u32,
 };
 
 /// A library under the name documents import it with (`use std`).

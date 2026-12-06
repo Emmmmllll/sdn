@@ -30,6 +30,8 @@ pub const Type = @import("Value.zig").Type;
 pub const createTypesLibrary = schema.createTypesLibrary;
 /// The steps every tool runs on a document, including `std.config`.
 pub const analysis = @import("analysis.zig");
+/// Writes loaded libraries as library files.
+pub const libgen = @import("libgen.zig");
 /// Library files written in SDN (`use lib`).
 pub const libfile = @import("libfile.zig");
 

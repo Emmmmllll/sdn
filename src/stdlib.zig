@@ -9,6 +9,7 @@ const value_types = @import("Value.zig");
 const Value = value_types.Value;
 const Unit = value_types.Unit;
 const Type = value_types.Type;
+const schema = @import("schema.zig");
 const Context = value_types.Context;
 const Error = value_types.Error;
 
@@ -66,7 +67,8 @@ pub const config_function = &config_fn;
 const config_fn: value_types.Function = .{
     .call = checkConfig,
     .params = &.{&config_type},
-    .returns = &any_type,
+    // Only for `use std.config{ ... }`; tools read the argument.
+    .returns = schema.nothing,
     .doc =
     \\`use std.config{ schema: .file("schema.sdn"), libraries: { name: .file("lib.sdn") } }`
     \\configures how this document is read. Programs can override the schema and
@@ -74,10 +76,12 @@ const config_fn: value_types.Function = .{
     ,
 };
 const any_type: Type = .{ .kind = .any };
-const optional_any: Type = .{ .kind = .{ .optional = &any_type } };
+const optional_source: Type = .{ .kind = .{ .optional = &schema.data_source } };
+const source_map: Type = .{ .kind = .{ .map = &schema.data_source } };
+const optional_source_map: Type = .{ .kind = .{ .optional = &source_map } };
 const config_type: Type = .{ .kind = .{ .@"struct" = &.{
-    .{ .name = "schema", .type = &optional_any, .doc = "The schema the document is checked against: `.file(\"schema.sdn\")`, relative to the document." },
-    .{ .name = "libraries", .type = &optional_any, .doc = "Libraries the document can `use`: `{ name: .file(\"lib.sdn\") }`, relative to the document." },
+    .{ .name = "schema", .type = &optional_source, .doc = "The schema the document is checked against: `.file(\"schema.sdn\")`, relative to the document." },
+    .{ .name = "libraries", .type = &optional_source_map, .doc = "Libraries the document can `use`: `{ name: .file(\"lib.sdn\") }`, relative to the document." },
 } } };
 const number_type: Type = .{ .kind = .number };
 const string_type: Type = .{ .kind = .string };

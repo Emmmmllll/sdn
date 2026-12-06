@@ -108,6 +108,8 @@ pub const Type = struct {
     /// Used when a struct field with this type is missing.
     default: ?Value = null,
     doc: []const u8 = "",
+    /// The name of a named type like `Execution`, used in messages.
+    name: []const u8 = "",
 
     pub const Kind = union(enum) {
         any,
@@ -126,6 +128,24 @@ pub const Type = struct {
         @"union": []const Field,
         quantity: struct { dimension: ?[]const u8 = null, unit: ?*const Unit = null },
         void,
+        /// One of the decl literal calls in `options` (like `.file("x")`),
+        /// or else a value of `other`.
+        decl: struct { options: []const DeclOption, other: ?*const Type = null },
+        /// An object with any field names whose values have this type.
+        map: *const Type,
+        /// A type, e.g. `types.string` (for `types.list(T)` and friends).
+        type,
+        /// No value: a function returning nothing can only be called in a
+        /// `use` directive, like `use std.config{ ... }`.
+        nothing,
+    };
+
+    pub const DeclOption = struct {
+        name: []const u8,
+        params: []const *const Type = &.{},
+        /// Any number of arguments of the last parameter type.
+        variadic: bool = false,
+        doc: []const u8 = "",
     };
 
     pub const Field = struct {

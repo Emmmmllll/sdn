@@ -113,6 +113,9 @@ const Evaluator = struct {
     options: Options,
     /// Memoized values of `field`, `use` and `use_directive` nodes.
     slots: []Slot,
+    /// The call node that is the expression of the `use` directive being
+    /// evaluated; only it may call a function that returns nothing.
+    directive_call: ?Node.Index = null,
     errors: std.ArrayList(Error) = .empty,
 
     fn fail(e: *Evaluator, token: TokenIndex, comptime fmt: []const u8, args: anytype) EvalError {
@@ -162,6 +165,10 @@ const Evaluator = struct {
         }
         e.slots[decl] = .in_progress;
         const value_node = e.data(decl).lhs;
+        // The call directly in a `use` directive may return nothing.
+        const outer_directive = e.directive_call;
+        defer e.directive_call = outer_directive;
+        e.directive_call = if (e.tag(decl) == .use_directive) value_node else null;
         const result = if (value_node != 0) e.evalExpr(value_node) else e.importLibrary(name_token);
         const value = result catch |err| {
             e.slots[decl] = .failed;
@@ -382,6 +389,10 @@ const Evaluator = struct {
         }
         if (callee != .function) return e.fail(token, "cannot call {s}", .{callee.kindName()});
         ctx.userdata = callee.function.userdata;
+        if (callee.function.returns) |returns| if (returns.kind == .nothing and e.directive_call != node) {
+            const name = e.tree.tokenSlice(e.tree.lastToken(e.data(node).lhs));
+            return e.fail(token, "'{s}' returns nothing, it can only be used as `use {s}...`", .{ name, e.tree.source[e.tree.tokens.items(.start)[e.tree.firstToken(e.data(node).lhs)]..e.tree.tokens.items(.end)[e.tree.lastToken(e.data(node).lhs)]] });
+        };
         // A function without declared parameters can't do anything with
         // values that are only known later.
         if (!callee.function.accepts_unknown) for (args) |arg| if (arg == .unknown) return unknown;
@@ -886,6 +897,15 @@ test "libraries with their own value" {
         \\}
         \\
     , out.written());
+}
+
+test "functions that return nothing" {
+    try testEval("use std.config{}, a: 1",
+        \\{"a":1}
+    );
+    try testEvalError("use std, a: std.config{}", "'config' returns nothing, it can only be used as `use std.config...`");
+    // Only the call itself is allowed in the directive, not a call in its arguments.
+    try testEvalError("use std\nuse std.config{ schema: std.config{} }", "'config' returns nothing, it can only be used as `use std.config...`");
 }
 
 test "list documents" {
