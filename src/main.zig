@@ -85,7 +85,7 @@ pub fn main(init: std.process.Init) !void {
     const options = try parseArgs(arena, args);
 
     if (options.command == .lib) {
-        const libraries = try buildLibraries(arena, io, init.environ_map, options);
+        const libraries = try buildLibraries(arena, io, options);
         // The builtins for schema and library files can be written too.
         const types_lib = try arena.create(sdn.Library);
         types_lib.* = try sdn.createTypesLibrary(arena);
@@ -113,7 +113,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (options.command == .lsp) {
         if (comptime build_options.lsp) {
-            const setup = try buildSetup(arena, io, init.environ_map, options);
+            const setup = try buildSetup(arena, io, options);
             try sdn_lsp.runStdio(init.gpa, io, .{
                 .libraries = setup.libraries,
                 .schema = setup.schema,
@@ -143,10 +143,10 @@ pub fn main(init: std.process.Init) !void {
             if (diagnostics.count != 0) exit(out, err_out);
         },
         .check => {
-            const setup = try buildSetup(arena, io, init.environ_map, options);
+            const setup = try buildSetup(arena, io, options);
             _ = try evaluateSdn(arena, err_out, options.path, source, setup) orelse exit(out, err_out);
         },
-        .convert => try convertFile(arena, io, init.environ_map, options, source, out, err_out),
+        .convert => try convertFile(arena, io, options, source, out, err_out),
         .fmt => {
             var tree = try sdn.Ast.parse(arena, source);
             var diagnostics: Diagnostics = .{ .w = err_out, .tree = &tree, .path = options.path };
@@ -230,13 +230,12 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Options {
 fn buildLibraries(
     arena: std.mem.Allocator,
     io: Io,
-    environ: *const std.process.Environ.Map,
     options: Options,
 ) ![]const sdn.Library.Named {
     var libs: sdn.overrides.Libraries = .{};
     if (!options.no_std) {
         const std_lib = try libs.add(arena, "std", "");
-        std_lib.* = try sdn.createStdLibrary(arena, .{ .environ = environ });
+        std_lib.* = try sdn.createStdLibrary(arena);
     }
     // `types` and `lib` are only for library files.
     const types_lib = try arena.create(sdn.Library);
@@ -294,8 +293,8 @@ const Setup = struct {
     io: Io,
 };
 
-fn buildSetup(arena: std.mem.Allocator, io: Io, environ: *const std.process.Environ.Map, options: Options) !Setup {
-    const libraries = try buildLibraries(arena, io, environ, options);
+fn buildSetup(arena: std.mem.Allocator, io: Io, options: Options) !Setup {
+    const libraries = try buildLibraries(arena, io, options);
     const files = try arena.create(sdn.analysis.DiskFiles);
     files.* = .{ .io = io };
     var schema: ?*const sdn.Type = null;
@@ -362,7 +361,6 @@ fn renderMessage(_: void, err: sdn.Eval.Error, w: *Io.Writer) Io.Writer.Error!vo
 fn convertFile(
     arena: std.mem.Allocator,
     io: Io,
-    environ: *const std.process.Environ.Map,
     options: Options,
     source: [:0]const u8,
     out: *Io.Writer,
@@ -374,7 +372,7 @@ fn convertFile(
 
     var report: sdn.convert.Report = .{ .arena = arena };
     const value = switch (from) {
-        .sdn => try evaluateSdn(arena, err_out, options.path, source, try buildSetup(arena, io, environ, options)) orelse
+        .sdn => try evaluateSdn(arena, err_out, options.path, source, try buildSetup(arena, io, options)) orelse
             exit(out, err_out),
         .json => sdn.convert.parseJson(source, &report),
         .zon => sdn.convert.parseZon(source, &report),

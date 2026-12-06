@@ -358,11 +358,12 @@ const Generator = struct {
                 for (d.options, 0..) |option, i| try out.print("{s}.{s}(...)", .{ if (i == 0) "" else " or ", option.name });
             },
         }
-        if (t.default) |default| {
-            try out.writeAll("{ default: ");
-            try g.value(default, depth);
-            try out.writeAll(" }");
-        }
+        // TODO: defaults via fields instead of types
+        // if (t.default) |default| {
+        //     try out.writeAll("{ default: ");
+        //     try g.value(default, depth);
+        //     try out.writeAll(" }");
+        // }
     }
 };
 

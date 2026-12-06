@@ -101,7 +101,7 @@ pub fn namespace(lib: *Library, gpa: Allocator, name: []const u8) Allocator.Erro
         member.* = .{ .value = .{ .library = nested }, .doc = member.doc, .owned = true };
         return nested;
     }
-    return try lib.addLibrary(gpa, name, "");
+    return try lib.addNamespace(gpa, name, "");
 }
 
 /// Adds or replaces a member.
@@ -123,7 +123,7 @@ fn putMember(lib: *Library, gpa: Allocator, name: []const u8, member: Member) Al
 }
 
 /// Adds (or replaces) an empty nested library and returns it for filling.
-pub fn addLibrary(lib: *Library, gpa: Allocator, name: []const u8, doc: []const u8) Allocator.Error!*Library {
+pub fn addNamespace(lib: *Library, gpa: Allocator, name: []const u8, doc: []const u8) Allocator.Error!*Library {
     const nested = try gpa.create(Library);
     errdefer gpa.destroy(nested);
     nested.* = .{ .doc = doc };

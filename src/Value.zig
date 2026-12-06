@@ -105,17 +105,66 @@ pub const Unit = struct {
 /// A schema type. See `schema.zig`.
 pub const Type = struct {
     kind: Kind,
-    /// Used when a struct field with this type is missing.
-    default: ?Value = null,
     doc: []const u8 = "",
     /// The name of a named type like `Execution`, used in messages.
     name: []const u8 = "",
 
+    pub const any: Type = .{ .kind = .any };
+    pub const nothing: Type = .{ .kind = .nothing };
+    pub const @"type": Type = .{ .kind = .type };
+    pub const @"bool": Type = .{ .kind = .bool };
+    pub const string: Type = .{ .kind = .string };
+    pub const float: Type = .{ .kind = .float };
+    pub const number: Type = .{ .kind = .number };
+    pub const @"void": Type = .{ .kind = .void };
+
+    pub fn int(contraints: IntConstraints) Type {
+        return .{ .kind = .{ .int = contraints } };
+    }
+    pub fn @"enum"(names: []const []const u8) Type {
+        return .{ .kind = .{ .@"enum" = names } };
+    }
+    pub fn list(of: *const Type) Type {
+        return .{ .kind = .{ .list = of } };
+    }
+    pub fn optional(of: *const Type) Type {
+        return .{ .kind = .{ .optional = of } };
+    }
+    pub fn map(of: *const Type) Type {
+        return .{ .kind = .{ .map = of } };
+    }
+    pub fn @"struct"(name: []const u8, fields: []const Field) Type {
+        return .{
+            .kind = .{ .@"struct" = fields },
+            .name = name,
+        };
+    }
+    pub fn @"union"(name: []const u8, fields: []const Field) Type {
+        return .{
+            .kind = .{ .@"union" = fields },
+            .name = name,
+        };
+    }
+    pub fn quantity(opts: QuantityOptions) Type {
+        return .{
+            .kind = .{ .quantity = opts },
+        };
+    }
+    pub fn function(opts: FunctionOptions) Type {
+        return .{
+            .kind = .{ .function = opts },
+        };
+    }
+
+    pub const IntConstraints = struct { min: ?i64 = null, max: ?i64 = null };
+    pub const QuantityOptions = struct { dimension: ?[]const u8 = null, unit: ?*const Unit = null };
+    pub const FunctionOptions = struct { params: ?[]const *const Type = null, returns: ?*const Type = null };
+    pub const StructOptions = struct { fields: []const Field, decls: []const DeclOption };
     pub const Kind = union(enum) {
         any,
         bool,
         string,
-        int: struct { min: ?i64 = null, max: ?i64 = null },
+        int: IntConstraints,
         float,
         /// An integer or a float.
         number,
@@ -126,7 +175,7 @@ pub const Type = struct {
         @"struct": []const Field,
         /// Exactly one of the fields; `void` fields take no payload.
         @"union": []const Field,
-        quantity: struct { dimension: ?[]const u8 = null, unit: ?*const Unit = null },
+        quantity: QuantityOptions,
         void,
         /// One of the decl literal calls in `options` (like `.file("x")`),
         /// or else a value of `other`.
@@ -139,7 +188,7 @@ pub const Type = struct {
         /// `use` directive, like `use std.config{ ... }`.
         nothing,
         /// A function value, e.g. a lambda `[x] => x * 2`.
-        function: struct { params: ?[]const *const Type = null, returns: ?*const Type = null },
+        function: FunctionOptions,
     };
 
     pub const DeclOption = struct {
@@ -153,6 +202,7 @@ pub const Type = struct {
     pub const Field = struct {
         name: []const u8,
         type: *const Type,
+        default: ?*const Value = null,
         doc: []const u8 = "",
     };
 };
@@ -207,23 +257,175 @@ pub const Context = struct {
         return result;
     }
 
-    /// Checks the argument count.
-    pub fn expectArgs(ctx: *Context, args: []const Value, count: usize) Error!void {
+    pub fn expectValue(ctx: *Context, T: type, val: Value) Error!T {
+        if (T == i64) return ctx.expectInt(val);
+        if (T == f64) return ctx.expectFloat(val);
+        if (T == []const u8) return ctx.expectString(val);
+        if (T == []const Value) return ctx.expectList(val);
+        if (T == []const Value.Field) return ctx.expectObject(val);
+        if (T == *const Type) return ctx.expectType(val);
+        if (T == Value) return val;
+        if (T == *const Unit) return ctx.expectUnit(val);
+        if (T == *const Library) return ctx.expectLibrary(val);
+        if (T == *const Function) return ctx.expectFunction(val);
+        return switch (@typeInfo(T)) {
+            .int => @compileError("Only i64 integers are supported"),
+            .float => @compileError("Only f64 floats are  supported"),
+            .bool => ctx.expectBool(val),
+            .optional => |info| switch (val.resolved()) {
+                .null => null,
+                else => if (@typeInfo(info.child) != .optional)
+                    try expectValue(ctx, info.child, val)
+                else
+                    @compileError("Double optionals (??) are not allowed"),
+            },
+            .pointer => |info| switch (info.size) {
+                .one => @compileError("Pointer Not supported"),
+                else => @compileError("Type" ++ @typeName(T) ++ " is not supported"),
+            },
+            .@"struct" => |info| if (info.is_tuple)
+                ctx.expectTuple(T, try ctx.expectList(val))
+            else
+                ctx.expectStruct(T, try ctx.expectObject(val)),
+
+            else => @compileError("Type " ++ @typeName(T) ++ " is not supported here"),
+        };
+    }
+
+    pub fn expectArgs(ctx: *Context, T: type, args: []const Value) Error!T {
+        const count = @typeInfo(T).@"struct".field_names.len;
+        try ctx.expectArgsCount(args, count);
+        return ctx.expectTuple(T, args);
+    }
+
+    pub fn expectSingleArg(ctx: *Context, T: type, args: []const Value) Error!T {
+        try ctx.expectArgsCount(args, 1);
+        return ctx.expectValue(T, args[0]);
+    }
+
+    pub fn expectSingleArgValue(ctx: *Context, args: []const Value) Error!Value {
+        try ctx.expectArgsCount(args, 1);
+        return args[0];
+    }
+
+    pub fn expectArgsCount(ctx: *Context, args: []const Value, count: usize) Error!void {
         if (args.len != count) return ctx.fail("expected {d} argument(s), found {d}", .{ count, args.len });
     }
 
-    pub fn float(ctx: *Context, value: Value) Error!f64 {
-        return switch (value) {
+    pub fn expectStruct(ctx: *Context, T: type, fields: []const Value.Field) Error!T {
+        const info = @typeInfo(T).@"struct";
+        var res: T = undefined;
+        var visited: [info.field_names.len]bool = @splat(false);
+        for (fields) |field| {
+            inline for (info.field_names, info.field_types, 0..) |name, FT, i| {
+                if (std.mem.eql(u8, field.name, name)) {
+                    if (visited[i]) return ctx.fail("field {s} is assigned more than once", .{field.name});
+                    @field(res, name) = try ctx.expectValue(FT, field.value);
+                    visited[i] = true;
+                    break;
+                }
+            } else {
+                return ctx.fail("unexpected field {s}", .{field.name});
+            }
+        }
+
+        inline for (
+            info.field_names,
+            info.field_attrs,
+            info.field_types,
+            &visited,
+        ) |name, attr, FT, v| {
+            if (!v) {
+                @field(res, name) = attr.defaultValue(FT) orelse
+                    return ctx.fail("missing field {s}", .{name});
+            }
+        }
+        return res;
+    }
+
+    pub fn expectTuple(ctx: *Context, T: type, values: []const Value) Error!T {
+        const info = @typeInfo(T).@"struct";
+        if (values.len != info.field_names.len)
+            return ctx.fail("expected {d} values, found {d}", .{ info.field_names.len, values.len });
+        var res: T = undefined;
+        inline for (info.field_names, info.field_types, values) |name, FT, val|
+            @field(res, name) = try ctx.expectValue(FT, val);
+        return res;
+    }
+
+    pub fn expectList(ctx: *Context, value: Value) Error![]const Value {
+        return switch (value.resolved()) {
+            .list => |v| v,
+            else => ctx.fail("expected list, found {s}", .{value.kindName()}),
+        };
+    }
+
+    pub fn expectObject(ctx: *Context, value: Value) Error![]const Value.Field {
+        return switch (value.resolved()) {
+            .object => |v| v,
+            else => ctx.fail("expected object, found {s}", .{value.kindName()}),
+        };
+    }
+
+    pub fn expectOptional(ctx: *Context, value: Value) Error!?Value {
+        _ = ctx;
+        return switch (value.resolved()) {
+            .null => null,
+            else => value,
+        };
+    }
+
+    pub fn expectBool(ctx: *Context, value: Value) Error!bool {
+        return switch (value.resolved()) {
+            .bool => |v| v,
+            else => ctx.fail("expected an boolean, found {s}", .{value.kindName()}),
+        };
+    }
+
+    pub fn expectInt(ctx: *Context, value: Value) Error!i64 {
+        return switch (value.resolved()) {
+            .int => |i| i,
+            else => ctx.fail("expected an integer, found {s}", .{value.kindName()}),
+        };
+    }
+
+    pub fn expectFloat(ctx: *Context, value: Value) Error!f64 {
+        return switch (value.resolved()) {
             .int => |i| @floatFromInt(i),
             .float => |f| f,
             else => ctx.fail("expected a number, found {s}", .{value.kindName()}),
         };
     }
 
-    pub fn string(ctx: *Context, value: Value) Error![]const u8 {
-        return switch (value) {
+    pub fn expectString(ctx: *Context, value: Value) Error![]const u8 {
+        return switch (value.resolved()) {
             .string => |s| s,
             else => ctx.fail("expected a string, found {s}", .{value.kindName()}),
+        };
+    }
+
+    pub fn expectType(ctx: *Context, value: Value) Error!*const Type {
+        return switch (value.resolved()) {
+            .type => |t| t,
+            else => ctx.fail("expected a type, found {s}", .{value.kindName()}),
+        };
+    }
+    pub fn expectUnit(ctx: *Context, value: Value) Error!*const Unit {
+        return switch (value.resolved()) {
+            .unit => |t| t,
+            else => ctx.fail("expected a unit, found {s}", .{value.kindName()}),
+        };
+    }
+    pub fn expectLibrary(ctx: *Context, value: Value) Error!*const Library {
+        return switch (value) {
+            .library => |t| t,
+            else => ctx.fail("expected a library, found {s}", .{value.kindName()}),
+        };
+    }
+    pub fn expectFunction(ctx: *Context, value: Value) Error!*const Function {
+        return switch (value.resolved()) {
+            .function => |t| t,
+            else => ctx.fail("expected a function, found {s}", .{value.kindName()}),
         };
     }
 };

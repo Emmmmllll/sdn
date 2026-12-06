@@ -28,7 +28,7 @@ pub const Libraries = struct {
 
     /// Adds an empty top-level library, or replaces one.
     pub fn add(libs: *Libraries, gpa: Allocator, name: []const u8, doc: []const u8) Allocator.Error!*Library {
-        return libs.root.addLibrary(gpa, name, doc);
+        return libs.root.addNamespace(gpa, name, doc);
     }
 
     /// The libraries in the form `Sema` and `Eval` take.

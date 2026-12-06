@@ -48,7 +48,7 @@ pub const Lib = struct {
     pub fn library(self: *const Lib, gpa: Allocator) Allocator.Error!Library {
         var lib: Library = .{ .doc = "Declares the members of a library file." };
         errdefer lib.deinit(gpa);
-        try lib.addFunction(gpa, "function", .{ .call = makeFunction, .userdata = @constCast(self), .params = &.{&function_options}, .returns = &any_type },
+        try lib.addFunction(gpa, "function", .{ .call = makeFunction, .userdata = @constCast(self), .params = &.{&function_options}, .returns = &.any },
             \\`function{ params: [T, ...], returns: T, doc: "...", run: ... }` declares a function.
             \\`run` is a function or `.shell("cmd", .arg(0), ...)`; without it, results are only known when the program runs.
         );
@@ -58,20 +58,25 @@ pub const Lib = struct {
     }
 };
 
-const unit_fn: Function = .{ .call = makeUnit, .params = &.{&unit_options}, .returns = &any_type };
-const namespace_fn: Function = .{ .call = makeNamespace, .params = &.{&namespace_options}, .returns = &any_type };
+const unit_fn: Function = .{
+    .call = makeUnit,
+    .params = &.{&unit_options},
+    .returns = &.any,
+};
+const namespace_fn: Function = .{
+    .call = makeNamespace,
+    .params = &.{&namespace_options},
+    .returns = &.any,
+};
 
 // Signatures of the `lib` functions, for the language server.
-const any_type: Type = .{ .kind = .any };
-const optional_any: Type = .{ .kind = .{ .optional = &any_type } };
-const string_type: Type = .{ .kind = .string };
-const optional_string: Type = .{ .kind = .{ .optional = &string_type } };
-const float_type: Type = .{ .kind = .float };
-const optional_float: Type = .{ .kind = .{ .optional = &float_type } };
-const list_of_types: Type = .{ .kind = .{ .list = schema.type_of_types } };
-const optional_type: Type = .{ .kind = .{ .optional = schema.type_of_types } };
-const optional_list: Type = .{ .kind = .{ .optional = &list_of_types } };
-const optional_execution: Type = .{ .kind = .{ .optional = &schema.execution } };
+const optional_any: Type = .optional(&.any);
+const optional_string: Type = .optional(&.string);
+const optional_float: Type = .optional(&.float);
+const list_of_types: Type = .list(&.type);
+const optional_type: Type = .optional(&.type);
+const optional_list: Type = .optional(&list_of_types);
+const optional_execution: Type = .optional(&schema.execution);
 
 const function_options: Type = .{ .kind = .{ .@"struct" = &.{
     .{ .name = "params", .type = &optional_list, .doc = "The parameter types, e.g. `[types.string, types.int]`. Default: none." },
@@ -80,7 +85,7 @@ const function_options: Type = .{ .kind = .{ .@"struct" = &.{
     .{ .name = "run", .type = &optional_execution, .doc = "How the function runs: a function value or `.shell(\"cmd\", .arg(0), ...)`. Without it, results are only known when the program runs." },
 } } };
 const unit_options: Type = .{ .kind = .{ .@"struct" = &.{
-    .{ .name = "dimension", .type = &string_type, .doc = "What the unit measures, e.g. `\"length\"`. Units of the same dimension convert into each other." },
+    .{ .name = "dimension", .type = &.string, .doc = "What the unit measures, e.g. `\"length\"`. Units of the same dimension convert into each other." },
     .{ .name = "factor", .type = &optional_float, .doc = "How many base units one of this unit is (for length: meters). Without it, the unit doesn't convert." },
     .{ .name = "name", .type = &optional_string, .doc = "The unit's name. Default: the field name." },
 } } };
@@ -88,19 +93,6 @@ const namespace_options: Type = .{ .kind = .{ .@"struct" = &.{
     .{ .name = "value", .type = &optional_any, .doc = "The namespace's own value, used where the namespace is used as a value." },
     .{ .name = "members", .type = &optional_any, .doc = "The members, like the fields of a library file." },
 } } };
-
-fn objectArg(ctx: *Context, args: []const Value) Error![]const Value.Field {
-    try ctx.expectArgs(args, 1);
-    const v = args[0].resolved();
-    if (v != .object) return ctx.fail("expected an object, found {s}", .{v.kindName()});
-    return v.object;
-}
-
-fn typeOf(ctx: *Context, value: Value) Error!*const Type {
-    const v = value.resolved();
-    if (v != .type) return ctx.fail("expected a type, found {s}", .{v.kindName()});
-    return v.type;
-}
 
 // ---------------------------------------------------------------------------
 // Declared functions
@@ -115,60 +107,62 @@ const Declared = struct {
 const Run = union(enum) {
     none,
     function: *const Function,
-    /// Command parts: strings, numbers or `.arg(n)` decl calls.
     shell: []const Value,
 };
 
 fn makeFunction(ctx: *Context, args: []const Value) Error!Value {
+    const arg = try ctx.expectSingleArg(struct {
+        params: ?[]const Value = null,
+        returns: *const Type = &.any,
+        doc: []const u8 = "",
+        run: ?Value = null,
+    }, args);
     const lib: *const Lib = @ptrCast(@alignCast(ctx.userdata.?));
     var params: []const *const Type = &.{};
-    var returns: *const Type = schema.any_type;
-    var doc: []const u8 = "";
     var run: Run = .none;
-    for (try objectArg(ctx, args)) |f| {
-        const v = f.value.resolved();
-        if (std.mem.eql(u8, f.name, "params")) {
-            if (v != .list) return ctx.fail("'params' must be a list of types, found {s}", .{v.kindName()});
-            const list = try ctx.arena.alloc(*const Type, v.list.len);
-            for (v.list, list) |item, *out| out.* = try typeOf(ctx, item);
-            params = list;
-        } else if (std.mem.eql(u8, f.name, "returns")) {
-            returns = try typeOf(ctx, v);
-        } else if (std.mem.eql(u8, f.name, "doc")) {
-            doc = try ctx.string(v);
-        } else if (std.mem.eql(u8, f.name, "run")) {
-            run = switch (v) {
-                .null => .none,
-                .function => |function| .{ .function = function },
-                .decl_call => |call| blk: {
-                    if (!std.mem.eql(u8, call.name, "shell")) return ctx.fail("unknown execution '.{s}', expected '.shell(...)' or a function", .{call.name});
-                    if (call.args.len == 0) return ctx.fail("'.shell()' needs a command", .{});
-                    for (call.args) |part| switch (part) {
-                        .string, .int, .float => {},
-                        .decl_call => |arg| {
-                            if (!std.mem.eql(u8, arg.name, "arg") or arg.args.len != 1 or arg.args[0] != .int) {
-                                return ctx.fail("expected '.arg(n)', found '.{s}(...)'", .{arg.name});
-                            }
-                            const n = arg.args[0].int;
-                            if (n < 0 or n >= params.len) return ctx.fail(".arg({d}) is out of range, the function has {d} parameter(s)", .{ n, params.len });
-                        },
-                        else => return ctx.fail("shell parts must be strings, numbers or .arg(n), found {s}", .{part.kindName()}),
-                    };
-                    break :blk .{ .shell = call.args };
-                },
-                else => return ctx.fail("'run' must be a function or '.shell(...)', found {s}", .{v.kindName()}),
-            };
-        } else return ctx.fail("unknown option '{s}', expected params, returns, doc or run", .{f.name});
+    if (arg.params) |arg_list| {
+        const list = try ctx.arena.alloc(*const Type, arg_list.len);
+        for (arg_list, list) |item, *out| out.* = try ctx.expectType(item);
+        params = list;
+    }
+    if (arg.run) |v| {
+        run = switch (v) {
+            .null => .none,
+            .function => |function| .{ .function = function },
+            .decl_call => |call| blk: {
+                if (!std.mem.eql(u8, call.name, "shell")) return ctx.fail("unknown execution '.{s}', expected '.shell(...)' or a function", .{call.name});
+                if (call.args.len == 0) return ctx.fail("'.shell()' needs a command", .{});
+                for (call.args) |part| switch (part) {
+                    .string, .int, .float => {},
+                    else => return ctx.fail("shell parts must be strings or numbers, found {s}", .{part.kindName()}),
+                };
+                break :blk .{ .shell = call.args };
+            },
+            else => return ctx.fail("'run' must be a function or '.shell(...)', found {s}", .{v.kindName()}),
+        };
     }
 
     // Try a lambda with values of the parameter types: finds type errors in
     // its body and checks what it gives against `returns`.
-    if (run == .function and run.function.accepts_unknown) try probe(ctx, run.function, params, returns);
+    if (run == .function and run.function.accepts_unknown)
+        try probe(ctx, run.function, params, arg.returns);
 
     const declared = try ctx.arena.create(Declared);
-    declared.* = .{ .params = params, .returns = returns, .run = run, .io = lib.io };
+    declared.* = .{
+        .params = params,
+        .returns = arg.returns,
+        .run = run,
+        .io = lib.io,
+    };
     const function = try ctx.arena.create(Function);
-    function.* = .{ .call = callDeclared, .userdata = declared, .params = params, .returns = returns, .doc = doc, .accepts_unknown = true };
+    function.* = .{
+        .call = callDeclared,
+        .userdata = declared,
+        .params = params,
+        .returns = arg.returns,
+        .doc = arg.doc,
+        .accepts_unknown = true,
+    };
     return .{ .function = function };
 }
 
@@ -272,35 +266,27 @@ fn argText(ctx: *Context, v: Value) Error![]const u8 {
 // Units and namespaces
 
 fn makeUnit(ctx: *Context, args: []const Value) Error!Value {
+    const arg = try ctx.expectSingleArg(struct {
+        dimension: []const u8,
+        name: []const u8 = "",
+        factor: ?f64 = null,
+    }, args);
     const unit = try ctx.arena.create(Unit);
-    unit.* = .{ .name = "", .dimension = "" };
-    for (try objectArg(ctx, args)) |f| {
-        const v = f.value.resolved();
-        if (std.mem.eql(u8, f.name, "dimension")) {
-            unit.dimension = try ctx.string(v);
-        } else if (std.mem.eql(u8, f.name, "factor")) {
-            unit.factor = try ctx.float(v);
-        } else if (std.mem.eql(u8, f.name, "name")) {
-            unit.name = try ctx.string(v);
-        } else return ctx.fail("unknown option '{s}', expected dimension, factor or name", .{f.name});
-    }
+    unit.* = .{
+        .name = arg.name,
+        .dimension = arg.dimension,
+        .factor = arg.factor,
+    };
     if (unit.dimension.len == 0) return ctx.fail("a unit needs a 'dimension'", .{});
     return .{ .unit = unit };
 }
 
 fn makeNamespace(ctx: *Context, args: []const Value) Error!Value {
-    var own: ?Value = null;
-    var members: []const Value.Field = &.{};
-    for (try objectArg(ctx, args)) |f| {
-        if (std.mem.eql(u8, f.name, "value")) {
-            own = f.value;
-        } else if (std.mem.eql(u8, f.name, "members")) {
-            const v = f.value.resolved();
-            if (v != .object) return ctx.fail("'members' must be an object, found {s}", .{v.kindName()});
-            members = v.object;
-        } else return ctx.fail("unknown option '{s}', expected value or members", .{f.name});
-    }
-    return .{ .library = try toLibrary(ctx.arena, members, own, "") };
+    const arg = try ctx.expectSingleArg(struct {
+        value: ?Value = null,
+        members: []const Value.Field = &.{},
+    }, args);
+    return .{ .library = try toLibrary(ctx.arena, arg.members, arg.value, "") };
 }
 
 /// Builds a library from the fields of an evaluated object. Everything is

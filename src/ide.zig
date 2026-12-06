@@ -690,11 +690,12 @@ pub const Document = struct {
         // What the schema expects here.
         if (doc.tag(decl) == .field) if (try doc.schemaField(arena, decl)) |f| {
             out.print("\n\nSchema: {s}", .{schema.describe(f.type)}) catch return error.OutOfMemory;
-            if (f.type.default) |default| {
-                out.writeAll(", default `") catch return error.OutOfMemory;
-                writePreview(out, default, 0) catch return error.OutOfMemory;
-                out.writeAll("`") catch return error.OutOfMemory;
-            }
+            // TODO: defaults via fields instead of types
+            // if (f.type.default) |default| {
+            //     out.writeAll(", default `") catch return error.OutOfMemory;
+            //     writePreview(out, default, 0) catch return error.OutOfMemory;
+            //     out.writeAll("`") catch return error.OutOfMemory;
+            // }
             // The schema's doc, unless the field documents itself.
             if (!has_docs and f.doc.len != 0) out.print("\n\n{s}", .{f.doc}) catch return error.OutOfMemory;
         };

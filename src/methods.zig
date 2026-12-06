@@ -275,13 +275,13 @@ fn last(_: *Context, receiver: Value, _: []const Value) Error!Value {
 }
 
 fn join(ctx: *Context, receiver: Value, args: []const Value) Error!Value {
-    const sep = try ctx.string(args[0]);
+    const sep = try ctx.expectString(args[0]);
     var out: std.ArrayList(u8) = .empty;
     for (receiver.list, 0..) |item, i| {
         const v = item.resolved();
         if (v == .unknown) return .{ .unknown = &string };
         if (i != 0) try out.appendSlice(ctx.arena, sep);
-        try out.appendSlice(ctx.arena, try ctx.string(v));
+        try out.appendSlice(ctx.arena, try ctx.expectString(v));
     }
     return .{ .string = out.items };
 }
@@ -303,7 +303,7 @@ fn lower(ctx: *Context, receiver: Value, _: []const Value) Error!Value {
 }
 
 fn split(ctx: *Context, receiver: Value, args: []const Value) Error!Value {
-    const sep = try ctx.string(args[0]);
+    const sep = try ctx.expectString(args[0]);
     if (sep.len == 0) return ctx.fail("the separator can't be empty", .{});
     var parts: std.ArrayList(Value) = .empty;
     var it = std.mem.splitSequence(u8, receiver.string, sep);

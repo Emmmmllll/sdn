@@ -281,7 +281,7 @@ const Evaluator = struct {
         // `params` only tells the count; the types come from where it is used.
         const params = if (e.tag(node) == .lambda_variadic) null else blk: {
             const list = try e.arena.alloc(*const value_types.Type, count);
-            @memset(list, schema.any_type);
+            @memset(list, &.any);
             break :blk list;
         };
         const function = try e.arena.create(value_types.Function);
@@ -703,7 +703,7 @@ const Evaluator = struct {
                 }
             }
         }
-        if (is_unknown) return .{ .unknown = schema.string_type };
+        if (is_unknown) return .{ .unknown = &.string };
         return .{ .string = text.items };
     }
 
@@ -737,8 +737,8 @@ fn callClosure(ctx: *value_types.Context, args: []const Value) value_types.Error
 }
 
 /// A value about which nothing is known yet.
-const unknown: Value = .{ .unknown = schema.any_type };
-const unknown_bool: Value = .{ .unknown = schema.bool_type };
+const unknown: Value = .{ .unknown = &.any };
+const unknown_bool: Value = .{ .unknown = &.bool };
 
 /// `rhs` converted into the unit of `lhs` if both are quantities of the
 /// same dimension with factors; otherwise `rhs` unchanged.
