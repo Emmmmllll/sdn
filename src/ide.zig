@@ -132,6 +132,8 @@ pub const Document = struct {
                 .field, .identifier, .lambda_param => doc.token_nodes[main] = node,
                 .use, .unit_literal, .enum_literal => doc.token_nodes[main + 1] = node,
                 .field_access => doc.token_nodes[d.rhs] = node,
+                // The `=>` of a lambda: hover shows its signature.
+                .lambda, .lambda_variadic => doc.token_nodes[main] = node,
                 else => {},
             }
         }
@@ -563,13 +565,59 @@ pub const Document = struct {
                 .field, .use => |decl| try doc.describeDecl(arena, decl),
                 .member => |m| try describeMember(arena, doc.tree.identifierName(token), m),
                 .library => |lib| try std.fmt.allocPrint(arena, "library\n\n{s}", .{lib.doc}),
-                .param => |param| try std.fmt.allocPrint(arena, "```sdn\n(parameter) {s}\n```", .{doc.tree.tokenSlice(doc.mainToken(param))}),
+                .param => |param| try doc.describeParam(arena, param),
                 .none => null,
             },
-            .lambda_param => try std.fmt.allocPrint(arena, "```sdn\n(parameter) {s}\n```", .{doc.tree.tokenSlice(doc.mainToken(node))}),
+            .lambda_param => try doc.describeParam(arena, node),
+            .lambda, .lambda_variadic => try doc.describeLambda(arena, node),
             .enum_literal => try doc.describeEnumLiteral(arena, node),
             else => null,
         };
+    }
+
+    /// `(parameter) x: an integer`, with the type from the lambda's first call.
+    fn describeParam(doc: *const Document, arena: Allocator, param: Node.Index) Allocator.Error![]const u8 {
+        const name = doc.tree.tokenSlice(doc.mainToken(param));
+        const value = doc.paramValue(param) orelse return std.fmt.allocPrint(arena, "```sdn\n(parameter) {s}\n```", .{name});
+        return std.fmt.allocPrint(arena, "```sdn\n(parameter) {s}: {s}\n```", .{ name, try describeValue(arena, value) });
+    }
+
+    /// `[x, y] => ...` with what its parameters hold and what it gives.
+    fn describeLambda(doc: *const Document, arena: Allocator, lambda: Node.Index) Allocator.Error!?[]const u8 {
+        var out: std.Io.Writer.Allocating = .init(arena);
+        const w = &out.writer;
+        const info = doc.tree.extraData(doc.data(lambda).lhs, Node.Lambda);
+        const params = doc.tree.extraRange(info.params_start, info.params_end);
+        const call = if (doc.result) |result| result.lambda_calls[lambda] else Eval.LambdaCall{};
+        w.writeAll("```sdn\n") catch return error.OutOfMemory;
+        if (doc.tag(lambda) == .lambda_variadic) {
+            w.print("{s} => ...", .{doc.tree.tokenSlice(doc.mainToken(params[0]))}) catch return error.OutOfMemory;
+        } else {
+            w.writeAll("[") catch return error.OutOfMemory;
+            for (params, 0..) |param, i| w.print("{s}{s}", .{ if (i == 0) "" else ", ", doc.tree.tokenSlice(doc.mainToken(param)) }) catch return error.OutOfMemory;
+            w.writeAll("] => ...") catch return error.OutOfMemory;
+        }
+        w.writeAll("\n```") catch return error.OutOfMemory;
+        if (call.args) |args| {
+            w.writeAll("\n") catch return error.OutOfMemory;
+            for (params, 0..) |param, i| {
+                const v = if (doc.tag(lambda) == .lambda_variadic) args[0] else args[i];
+                w.print("\n- `{s}`: {s}", .{ doc.tree.tokenSlice(doc.mainToken(param)), try describeValue(arena, v) }) catch return error.OutOfMemory;
+            }
+            if (call.result) |result| w.print("\n- gives {s}", .{try describeValue(arena, result)}) catch return error.OutOfMemory;
+        } else {
+            w.writeAll("\n\nNot called, so the parameter types are unknown.") catch return error.OutOfMemory;
+        }
+        return out.written();
+    }
+
+    /// What a lambda parameter held in the lambda's first call.
+    fn paramValue(doc: *const Document, param: Node.Index) ?Value {
+        const result = doc.result orelse return null;
+        const lambda = doc.parents[param];
+        if (lambda == no_parent or lambda >= result.lambda_calls.len) return null;
+        const args = result.lambda_calls[lambda].args orelse return null;
+        return if (doc.tag(lambda) == .lambda_variadic) args[0] else args[doc.data(param).rhs];
     }
 
     /// An enum literal or decl literal (`.safe`, `.file(...)`, `.arg(0)`)
@@ -845,6 +893,8 @@ pub const Document = struct {
         @memset(copy.parents, no_parent);
         copy.parents[0] = 0;
         copy.setParents(0);
+        // Evaluated for the types of lambda parameters.
+        if (copy.tree.errors.len == 0) copy.result = try Eval.evaluate(arena, tree, sema, .{ .libraries = doc.libraries });
         return copy;
     }
 
@@ -1104,6 +1154,8 @@ pub const Document = struct {
         value: Value,
         /// A list or string: only methods.
         methods: methods_mod.Receiver,
+        /// A struct type, for values only known later.
+        type: *const Type,
     };
 
     /// The parameter `name` of the innermost lambda around `offset`.
@@ -1177,6 +1229,11 @@ pub const Document = struct {
     /// in `people.map([p] => p.name)`, `p` is an item of `people`.
     fn paramPlace(doc: *const Document, param: Node.Index, depth: usize) Place {
         if (depth > 32) return .none;
+        // What it held when the lambda was called.
+        if (doc.paramValue(param)) |value| {
+            const place = placeOfValue(value.resolved());
+            if (place != .none) return place;
+        }
         const lambda = doc.parents[param];
         if (lambda == no_parent) return .none;
         if (doc.tag(lambda) == .lambda_variadic) return .{ .methods = .list };
@@ -1234,6 +1291,18 @@ pub const Document = struct {
             .object => .{ .value = value },
             .list => .{ .methods = .list },
             .string => .{ .methods = .string },
+            .unknown => |t| placeOfType(t),
+            else => .none,
+        };
+    }
+
+    /// A value only known later, of type `t`.
+    fn placeOfType(t: *const Type) Place {
+        return switch (t.kind) {
+            .@"struct" => .{ .type = t },
+            .list => .{ .methods = .list },
+            .string => .{ .methods = .string },
+            .optional => |child| placeOfType(child),
             else => .none,
         };
     }
@@ -1251,6 +1320,9 @@ pub const Document = struct {
             .value => |value| if (value == .object) for (value.object) |f| {
                 if (std.mem.eql(u8, f.name, name)) return placeOfValue(f.value);
             },
+            .type => |t| for (t.kind.@"struct") |f| {
+                if (std.mem.eql(u8, f.name, name)) return placeOfType(f.type);
+            },
             .decl, .none, .methods => {},
         }
         return .none;
@@ -1266,6 +1338,12 @@ pub const Document = struct {
                 try methodCompletions(arena, .object, list);
             },
             .methods => |receiver| try methodCompletions(arena, receiver, list),
+            .type => |t| {
+                for (t.kind.@"struct") |f| {
+                    try list.append(arena, .{ .label = f.name, .kind = .field, .detail = schema.describe(f.type), .documentation = f.doc });
+                }
+                try methodCompletions(arena, .object, list);
+            },
             .library => |lib| {
                 for (lib.members.keys(), lib.members.values()) |name, member| {
                     try list.append(arena, .{
@@ -1308,6 +1386,29 @@ pub const Document = struct {
         }
     }
 };
+
+/// `an integer`, `an object { name, age }` or the type of a value only
+/// known later.
+fn describeValue(arena: Allocator, value: Value) Allocator.Error![]const u8 {
+    var names: std.ArrayList(u8) = .empty;
+    switch (value.resolved()) {
+        .object => |fields| for (fields, 0..) |f, i| {
+            try names.appendSlice(arena, if (i == 0) " { " else ", ");
+            try names.appendSlice(arena, f.name);
+        },
+        .unknown => |t| if (t.kind == .@"struct") for (t.kind.@"struct", 0..) |f, i| {
+            try names.appendSlice(arena, if (i == 0) " { " else ", ");
+            try names.print(arena, "{s}: {s}", .{ f.name, schema.describe(f.type) });
+        },
+        else => {},
+    }
+    if (names.items.len != 0) try names.appendSlice(arena, " }");
+    const kind = switch (value.resolved()) {
+        .unknown => |t| schema.describe(t),
+        else => |v| v.kindName(),
+    };
+    return std.fmt.allocPrint(arena, "{s}{s}", .{ kind, names.items });
+}
 
 /// How a function is called: `name{` if it takes a single object, else `name(`.
 /// A snippet with the closing bracket and the cursor before it:
@@ -1719,6 +1820,56 @@ test "fields of builtin functions" {
     const math_doc = try Document.init(testing.allocator, math_source, options);
     defer math_doc.deinit();
     try testing.expect(std.mem.indexOf(u8, try labels(a, try math_doc.completions(a, math_source.len - 1)), "pow($0) ") != null);
+}
+
+test "types of lambda parameters" {
+    var std_lib = try stdlib.createStdLibrary(testing.allocator, .{});
+    defer std_lib.deinit(testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const options: Options = .{ .libraries = &.{.{ .name = "std", .library = &std_lib }}, .builtins_by_use = true };
+    const labels = struct {
+        fn labels(alloc: Allocator, items: []const Completion) ![]const u8 {
+            var out: std.ArrayList(u8) = .empty;
+            for (items) |item| try out.print(alloc, "{s} ", .{item.label});
+            return out.items;
+        }
+    }.labels;
+
+    // `run` of a library function: the types come from `params`.
+    const lib_source =
+        \\use lib, use types
+        \\screen: lib.function{
+        \\  params: [types.struct{ name: types.string, size: types.int }],
+        \\  returns: types.string,
+        \\  run: [obj] => "Hi, $obj.name",
+        \\}
+        \\
+    ;
+    const lib_doc = try Document.init(testing.allocator, lib_source, options);
+    defer lib_doc.deinit();
+    const obj_hover = (try lib_doc.hover(a, std.mem.indexOf(u8, lib_source, "obj]").?)).?;
+    try testing.expect(std.mem.indexOf(u8, obj_hover, "(parameter) obj: an object { name: a string, size: an integer }") != null);
+    const lambda_hover = (try lib_doc.hover(a, std.mem.indexOf(u8, lib_source, "=>").?)).?;
+    try testing.expect(std.mem.indexOf(u8, lambda_hover, "- gives a string") != null);
+    // Completing `obj.` while the lambda doesn't parse yet.
+    const typing = "use lib, use types\nf: lib.function{ params: [types.struct{ name: types.string }], run: [obj] => obj. }\n";
+    const typing_doc = try Document.init(testing.allocator, typing, options);
+    defer typing_doc.deinit();
+    try testing.expectEqualStrings("name keys values fields ", try labels(a, try typing_doc.completions(a, std.mem.indexOf(u8, typing, "obj. ").? + 4)));
+
+    // `map` on a list: the types come from the items.
+    const map_source = "use list: [{ n: 1 }]\nresult: list.map([x] => x.n * 2)\n";
+    const map_doc = try Document.init(testing.allocator, map_source, options);
+    defer map_doc.deinit();
+    try testing.expect(std.mem.indexOf(u8, (try map_doc.hover(a, std.mem.indexOf(u8, map_source, "x]").?)).?, "x: an object { n }") != null);
+    try testing.expect(std.mem.indexOf(u8, (try map_doc.hover(a, std.mem.indexOf(u8, map_source, "=>").?)).?, "- gives an integer") != null);
+    // A lambda that is never called.
+    const unused = "use f: [x] => x\n";
+    const unused_doc = try Document.init(testing.allocator, unused, options);
+    defer unused_doc.deinit();
+    try testing.expect(std.mem.indexOf(u8, (try unused_doc.hover(a, std.mem.indexOf(u8, unused, "=>").?)).?, "Not called") != null);
 }
 
 test "definitions in library files" {

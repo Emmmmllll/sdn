@@ -161,11 +161,28 @@ fn makeFunction(ctx: *Context, args: []const Value) Error!Value {
         } else return ctx.fail("unknown option '{s}', expected params, returns, doc or run", .{f.name});
     }
 
+    // Try a lambda with values of the parameter types: finds type errors in
+    // its body and checks what it gives against `returns`.
+    if (run == .function and run.function.accepts_unknown) try probe(ctx, run.function, params, returns);
+
     const declared = try ctx.arena.create(Declared);
     declared.* = .{ .params = params, .returns = returns, .run = run, .io = lib.io };
     const function = try ctx.arena.create(Function);
     function.* = .{ .call = callDeclared, .userdata = declared, .params = params, .returns = returns, .doc = doc, .accepts_unknown = true };
     return .{ .function = function };
+}
+
+fn probe(ctx: *Context, function: *const Function, params: []const *const Type, returns: *const Type) Error!void {
+    const args = try ctx.arena.alloc(Value, params.len);
+    for (args, params) |*arg, param| arg.* = .{ .unknown = param };
+    const result = (try ctx.callFunction(function, args)).resolved();
+    if (returns.kind == .nothing) return;
+    switch (result) {
+        .unknown => |t| if (!schema.compatible(t, returns)) {
+            return ctx.fail("'run' gives {s}, but 'returns' is {s}", .{ schema.describe(t), schema.describe(returns) });
+        },
+        else => _ = try checkValue(ctx, result, returns, "result of 'run'", 0),
+    }
 }
 
 fn callDeclared(ctx: *Context, args: []const Value) Error!Value {
@@ -187,13 +204,7 @@ fn callDeclared(ctx: *Context, args: []const Value) Error!Value {
 
     const result = switch (declared.run) {
         .none => return .{ .unknown = declared.returns },
-        .function => |function| blk: {
-            var inner = ctx.*;
-            inner.userdata = function.userdata;
-            const r = function.call(&inner, checked);
-            ctx.message = inner.message;
-            break :blk try r;
-        },
+        .function => |function| try ctx.callFunction(function, checked),
         .shell => |parts| try runShell(ctx, declared, parts, checked),
     };
     if (declared.returns.kind == .nothing) return .null;
@@ -537,14 +548,38 @@ test "lambdas as run" {
     const tools = try env.loadLibrary(
         \\use lib, use types
         \\greet: lib.function{ params: [types.string], returns: types.string, run: [name] => "Hello, $name" }
-        \\broken: lib.function{ params: [types.int], returns: types.int, run: [n] => n + "x" }
+        \\broken: lib.function{ params: [types.int], returns: types.int, run: [n] => 10 / n }
     );
     // Called from another document than the one that defines the lambda.
     const ok = try env.run(tools, "use tools, a: tools.greet(\"SDN\")");
     try testing.expectEqual(@as(usize, 0), ok.errors.len);
     try testing.expectEqualStrings("Hello, SDN", ok.value.object[0].value.string);
-    const bad = try env.run(tools, "use tools, a: tools.broken(1)");
-    try testing.expectEqualStrings("cannot apply '+' to an integer and a string", bad.errors[0].message);
+    const bad = try env.run(tools, "use tools, a: tools.broken(0)");
+    try testing.expectEqualStrings("division by zero", bad.errors[0].message);
+}
+
+test "lambdas as run are checked against params and returns" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "run: [n] => n + \"x\"", "cannot apply '+' to an integer and a string" },
+        .{ "run: [n] => n * 2", "'run' gives an integer, but 'returns' is a string" },
+        .{ "run: [n] => n > 1", "'run' gives a bool, but 'returns' is a string" },
+        .{ "run: [n] => !n", "'!' needs a bool, found an integer" },
+        .{ "run: [a, b] => a", "the function expects 2 argument(s), found 1" },
+    };
+    for (cases) |case| {
+        const source = try std.fmt.allocPrintSentinel(env.arena.allocator(), "use lib, use types\nf: lib.function{{ params: [types.int], returns: types.string, {s} }}", .{case[0]}, 0);
+        var message: []const u8 = "";
+        try testing.expectError(error.InvalidLibrary, load(env.arena.allocator(), source, "tools", try env.libraries(&.{}), &message));
+        if (std.mem.indexOf(u8, message, case[1]) == null) {
+            std.debug.print("expected '{s}' in '{s}'\n", .{ case[1], message });
+            return error.TestUnexpectedResult;
+        }
+    }
+    // Fine: a string, and `$n` makes one.
+    _ = try env.loadLibrary("use lib, use types\nf: lib.function{ params: [types.int], returns: types.string, run: [n] => \"$n\" }");
 }
 
 test "errors in library files" {

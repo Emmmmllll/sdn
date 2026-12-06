@@ -62,6 +62,43 @@ const any: Type = .{ .kind = .any };
 /// The type of values about which nothing is known.
 pub const any_type = &any;
 pub const string_type = &string;
+pub const bool_type = &boolean;
+
+/// A value standing for every value of `t`, to find out what an operation
+/// on a value only known later gives (`x * 2` with `x: types.int`). Null if
+/// `t` has no such value.
+pub fn sample(t: *const Type) ?Value {
+    return switch (t.kind) {
+        .bool => .{ .bool = false },
+        .string => .{ .string = "" },
+        .int, .number => .{ .int = 1 },
+        .float => .{ .float = 1 },
+        else => null,
+    };
+}
+
+/// The type of a value, as far as operators care.
+pub fn typeOfValue(v: Value) *const Type {
+    return switch (v) {
+        .bool => &boolean,
+        .string => &string,
+        .int => &int,
+        .float => &float,
+        .unknown => |t| t,
+        else => &any,
+    };
+}
+
+/// Whether values of `actual` can be values of `expected`.
+pub fn compatible(actual: *const Type, expected: *const Type) bool {
+    if (actual.kind == .any or expected.kind == .any) return true;
+    return switch (expected.kind) {
+        .optional => |child| actual.kind == .optional or compatible(actual, child),
+        .number => actual.kind == .int or actual.kind == .float or actual.kind == .number,
+        .float => actual.kind == .float or actual.kind == .int,
+        else => std.meta.activeTag(actual.kind) == std.meta.activeTag(expected.kind),
+    };
+}
 const boolean: Type = .{ .kind = .bool };
 const string: Type = .{ .kind = .string };
 const int: Type = .{ .kind = .{ .int = .{} } };

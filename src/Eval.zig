@@ -32,6 +32,9 @@ pub const Result = struct {
     errors: []const Error,
     /// The state of every `field` and `use` node, indexed by node.
     slots: []const Slot,
+    /// The first call of every lambda, indexed by node: what its parameters
+    /// held and what it gave. Editors show these as the parameter types.
+    lambda_calls: []const LambdaCall = &.{},
 
     /// The value of a `field` or `use` node, if it was evaluated successfully.
     pub fn declValue(result: Result, decl: Node.Index) ?Value {
@@ -58,8 +61,10 @@ pub fn evaluate(arena: Allocator, tree: *const Ast, sema: *const Sema, options: 
         .libraries = options.libraries,
         .options = options,
         .slots = try arena.alloc(Slot, tree.nodes.len),
+        .lambda_calls = try arena.alloc(LambdaCall, tree.nodes.len),
     };
     @memset(e.slots, .unvisited);
+    @memset(e.lambda_calls, .{});
 
     const value = e.evalRoot() catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -74,7 +79,7 @@ pub fn evaluate(arena: Allocator, tree: *const Ast, sema: *const Sema, options: 
             error.EvalFailed => {},
         };
     }
-    return .{ .value = value, .errors = e.errors.items, .slots = e.slots };
+    return .{ .value = value, .errors = e.errors.items, .slots = e.slots, .lambda_calls = e.lambda_calls };
 }
 
 /// Evaluates only the root `use` directives (e.g. `use std.schema{ ... }`).
@@ -89,8 +94,10 @@ pub fn evaluateDirectives(arena: Allocator, tree: *const Ast, sema: *const Sema,
         .libraries = options.libraries,
         .options = options,
         .slots = try arena.alloc(Slot, tree.nodes.len),
+        .lambda_calls = try arena.alloc(LambdaCall, tree.nodes.len),
     };
     @memset(e.slots, .unvisited);
+    @memset(e.lambda_calls, .{});
     for (tree.rootItems()) |item| {
         if (tree.nodes.items(.tag)[item] != .use_directive) continue;
         _ = e.evalDecl(item) catch |err| switch (err) {
@@ -102,6 +109,12 @@ pub fn evaluateDirectives(arena: Allocator, tree: *const Ast, sema: *const Sema,
 }
 
 const EvalError = error{ EvalFailed, OutOfMemory };
+
+pub const LambdaCall = struct {
+    /// One per parameter; for `args => ...` the list of all arguments.
+    args: ?[]const Value = null,
+    result: ?Value = null,
+};
 
 /// The arguments of one lambda call.
 const Frame = struct {
@@ -142,6 +155,7 @@ const Evaluator = struct {
     frame: ?*const Frame = null,
     /// How deeply lambdas are being called, to stop endless recursion.
     depth: usize = 0,
+    lambda_calls: []LambdaCall = &.{},
     errors: std.ArrayList(Error) = .empty,
 
     fn fail(e: *Evaluator, token: TokenIndex, comptime fmt: []const u8, args: anytype) EvalError {
@@ -288,6 +302,8 @@ const Evaluator = struct {
             break :blk try e.arena.dupe(Value, args);
         };
         if (e.depth >= max_depth) return e.fail(e.mainToken(node), "functions call each other too deeply (more than {d} levels)", .{max_depth});
+        const first_call = e.lambda_calls[node].args == null;
+        if (first_call) e.lambda_calls[node].args = values;
 
         const frame = try e.arena.create(Frame);
         frame.* = .{ .lambda = node, .values = values, .parent = closure.frame };
@@ -298,7 +314,9 @@ const Evaluator = struct {
             e.frame = outer;
             e.depth -= 1;
         }
-        return e.evalExpr(e.data(node).rhs);
+        const result = try e.evalExpr(e.data(node).rhs);
+        if (first_call) e.lambda_calls[node].result = result;
+        return result;
     }
 
     // -- Expressions ----------------------------------------------------------
@@ -371,7 +389,11 @@ const Evaluator = struct {
             },
             .bool_not => {
                 const operand = try e.evalValue(d.lhs);
-                if (operand == .unknown) return unknown;
+                if (operand == .unknown) {
+                    const s = schema.sample(operand.unknown) orelse return unknown_bool;
+                    if (s != .bool) return e.fail(main_token, "'!' needs a bool, found {s}", .{s.kindName()});
+                    return unknown_bool;
+                }
                 if (operand != .bool) return e.fail(main_token, "'!' needs a bool, found {s}", .{operand.kindName()});
                 return .{ .bool = !operand.bool };
             },
@@ -506,9 +528,44 @@ const Evaluator = struct {
         return .{ .int = int };
     }
 
+    /// `lhs op rhs` where a side is only known later: the operation is tried
+    /// on a stand-in value of its type, which finds type errors and the
+    /// type of the result (`x * 2` with `x: types.int` is an integer).
+    fn unknownBinary(e: *Evaluator, node: Node.Index, lhs: Value, rhs: Value) EvalError!Value {
+        const op_token = e.mainToken(node);
+        const op = e.tree.tokenTag(op_token);
+        const gives_bool = switch (op) {
+            .keyword_orelse, .plus, .minus, .asterisk, .slash, .percent => false,
+            else => true,
+        };
+        if (op == .keyword_orelse) return unknown;
+        const a = (if (lhs == .unknown) schema.sample(lhs.unknown) else lhs) orelse return if (gives_bool) unknown_bool else unknown;
+        const b = (if (rhs == .unknown) schema.sample(rhs.unknown) else rhs) orelse return if (gives_bool) unknown_bool else unknown;
+        switch (op) {
+            .keyword_and, .keyword_or => {
+                for ([_]Value{ a, b }) |side| if (side != .bool) return e.fail(op_token, "'{s}' needs bools, found {s}", .{ e.slice(op_token), side.kindName() });
+                return unknown_bool;
+            },
+            .equal_equal, .bang_equal => return unknown_bool,
+            .angle_bracket_left, .angle_bracket_left_equal, .angle_bracket_right, .angle_bracket_right_equal => {
+                _ = try e.compare(a, b, op_token);
+                return unknown_bool;
+            },
+            .plus, .minus, .asterisk, .slash, .percent => {
+                // A literal 0 divides by zero for every value.
+                const result = try e.arithmetic(op, a, b, op_token);
+                return .{ .unknown = schema.typeOfValue(result) };
+            },
+            else => unreachable,
+        }
+    }
+
     fn negate(e: *Evaluator, value: Value, token: TokenIndex) EvalError!Value {
         return switch (value) {
-            .unknown => value,
+            .unknown => |t| blk: {
+                if (schema.sample(t)) |s| _ = try e.negate(s, token);
+                break :blk value;
+            },
             .int => |i| if (i == std.math.minInt(i64)) e.fail(token, "negation overflows", .{}) else .{ .int = -i },
             .float => |f| .{ .float = -f },
             .quantity => |q| .{ .quantity = .{ .number = asNumber(try e.negate(numberValue(q.number), token)).?, .unit = q.unit } },
@@ -521,11 +578,7 @@ const Evaluator = struct {
         const op_token = e.mainToken(node);
         const op = e.tree.tokenTag(op_token);
         const lhs = try e.evalValue(d.lhs);
-        if (lhs == .unknown) {
-            // Still evaluate the right side for its errors.
-            _ = try e.evalValue(d.rhs);
-            return unknown;
-        }
+        if (lhs == .unknown) return e.unknownBinary(node, lhs, try e.evalValue(d.rhs));
         switch (op) {
             .keyword_orelse => return if (lhs == .null) e.evalExpr(d.rhs) else lhs,
             .keyword_and, .keyword_or => {
@@ -533,6 +586,7 @@ const Evaluator = struct {
                 // Short circuit.
                 if (lhs.bool == (op == .keyword_or)) return lhs;
                 const rhs = try e.evalValue(d.rhs);
+                if (rhs == .unknown) return e.unknownBinary(node, lhs, rhs);
                 if (rhs != .bool) return e.fail(op_token, "'{s}' needs bools, found {s}", .{ e.slice(op_token), rhs.kindName() });
                 return rhs;
             },
@@ -540,7 +594,7 @@ const Evaluator = struct {
         }
 
         const rhs = try e.evalValue(d.rhs);
-        if (rhs == .unknown) return unknown;
+        if (rhs == .unknown) return e.unknownBinary(node, lhs, rhs);
         switch (op) {
             .equal_equal => return .{ .bool = eql(lhs, rhs) },
             .bang_equal => return .{ .bool = !eql(lhs, rhs) },
@@ -684,6 +738,7 @@ fn callClosure(ctx: *value_types.Context, args: []const Value) value_types.Error
 
 /// A value about which nothing is known yet.
 const unknown: Value = .{ .unknown = schema.any_type };
+const unknown_bool: Value = .{ .unknown = schema.bool_type };
 
 /// `rhs` converted into the unit of `lhs` if both are quantities of the
 /// same dimension with factors; otherwise `rhs` unchanged.

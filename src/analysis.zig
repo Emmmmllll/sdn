@@ -515,6 +515,6 @@ test "the showcase file with its config, library and schema" {
     try testing.expectEqualStrings("ambient", field(app, "theme").string);
     try testing.expectEqualStrings("showcase is released under the \"MIT License\"\nCopyright (c) 2026, costs $0", field(app, "license").string);
     try testing.expectEqual(@as(usize, 4), field(root, "matrix").list.len);
-    // `lib.screen` runs `echo` with the object as JSON.
-    try testing.expect(std.mem.startsWith(u8, field(root, "screen").string, "Hi,  {"));
+    // `lib.screen` runs a lambda from the library file.
+    try testing.expectEqualStrings("Hi, Test", field(root, "screen").string);
 }
