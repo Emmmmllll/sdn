@@ -119,8 +119,8 @@ matrix: [
 /// args => args.join(" ")
 reversed: matrix.map([row] => row.map([cell] => 9 - cell))
 
-// std.screen{ <fields> }
+// std.greet{ name: "Test" }
 // is the shorthand form of an function call with an single object parameter:
 // e.g.
-// std.screen({ <fields> })
-screen: lib.screen{ name: "Test" }
+// std.greet({ name: "Test" })
+greeting: lib.greet{ name: "Test" }

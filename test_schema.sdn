@@ -35,4 +35,4 @@ data: types.any
 matrix: list(list(types.int{ min: 0 }))
 reversed: list(list(types.int{ min: 0 }))
 
-screen: string
+greeting: string

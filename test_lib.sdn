@@ -3,7 +3,7 @@ use lib
 use types
 
 /// Shows a screen. Only implemented by the program that reads the document.
-screen: lib.function{
+greet: lib.function{
   params: [ types.struct{ name: types.string } ],
   returns: types.string,
   run: [obj] => "Hi, $obj.name",
