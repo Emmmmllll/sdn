@@ -29,7 +29,7 @@ const usage =
     \\
     \\Module options (check, convert, lib, lsp):
     \\  --set <path>=<value>    Set a library member to an SDN value,
-    \\                          e.g. --set std.os.theme='"dark"'
+    \\                          e.g. --set tools.theme='"dark"'
     \\  --cmd <path>=<command>  Make a library member a function that runs a
     \\                          shell command with the call's arguments and
     \\                          returns its output, e.g. --cmd tools.git=git
@@ -40,6 +40,12 @@ const usage =
     \\Schema options (check, convert, lsp):
     \\  --schema <file>         Check documents against a schema file. Documents
     \\                          can't choose their own schema then.
+    \\
+    \\Language server options:
+    \\  --runner "<command>"    A program that reads the documents with its own
+    \\                          schema and libraries; it is run with
+    \\                          `--sdn-describe <dir>`. Editors can also name
+    \\                          runners in `initializationOptions`.
     \\
 ;
 
@@ -60,6 +66,8 @@ const Options = struct {
     overrides: std.ArrayList(Override) = .empty,
     /// `--lib name=file`, in order.
     lib_files: std.ArrayList(struct { name: []const u8, path: []const u8 }) = .empty,
+    /// `--runner "<command>"`, split at spaces.
+    runners: std.ArrayList([]const []const u8) = .empty,
 
     const Override = struct {
         kind: enum { value, command },
@@ -112,9 +120,13 @@ pub fn main(init: std.process.Init) !void {
     if (options.command == .lsp) {
         if (comptime build_options.lsp) {
             const setup = try buildSetup(arena, io, options);
+            var runners: std.ArrayList(sdn_lsp.RunnerConfig) = .empty;
+            for (options.runners.items) |command| try runners.append(arena, .{ .command = command });
             try sdn_lsp.runStdio(init.gpa, io, .{
                 .libraries = setup.libraries,
                 .schema = setup.schema,
+                .runners = runners.items,
+                .cache_dir = try cacheDir(arena, init.environ_map),
             });
             return;
         } else {
@@ -172,6 +184,14 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
+/// `$XDG_CACHE_HOME/sdn`, else `~/.cache/sdn`.
+fn cacheDir(arena: std.mem.Allocator, environ: *const std.process.Environ.Map) ![]const u8 {
+    if (environ.get("XDG_CACHE_HOME")) |dir| if (dir.len != 0) return std.fs.path.join(arena, &.{ dir, "sdn" });
+    if (environ.get("HOME")) |home| return std.fs.path.join(arena, &.{ home, ".cache", "sdn" });
+    if (environ.get("LOCALAPPDATA")) |dir| return std.fs.path.join(arena, &.{ dir, "sdn" });
+    return ".sdn-cache";
+}
+
 fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Options {
     var options: Options = .{
         .command = std.meta.stringToEnum(Command, args[1]) orelse
@@ -182,7 +202,7 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Options {
         const arg = args[i];
         const takes_value = std.mem.eql(u8, arg, "--from") or std.mem.eql(u8, arg, "--to") or
             std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--set") or std.mem.eql(u8, arg, "--cmd") or
-            std.mem.eql(u8, arg, "--schema") or std.mem.eql(u8, arg, "--lib");
+            std.mem.eql(u8, arg, "--schema") or std.mem.eql(u8, arg, "--lib") or std.mem.eql(u8, arg, "--runner");
         if (takes_value) {
             i += 1;
             if (i == args.len) fatal("'{s}' needs a value", .{arg});
@@ -195,6 +215,12 @@ fn parseArgs(arena: std.mem.Allocator, args: []const []const u8) !Options {
                 options.output = value;
             } else if (std.mem.eql(u8, arg, "--schema")) {
                 options.schema = value;
+            } else if (std.mem.eql(u8, arg, "--runner")) {
+                var parts: std.ArrayList([]const u8) = .empty;
+                var it = std.mem.tokenizeScalar(u8, value, ' ');
+                while (it.next()) |part| try parts.append(arena, part);
+                if (parts.items.len == 0) fatal("'--runner' needs a command", .{});
+                try options.runners.append(arena, parts.items);
             } else if (std.mem.eql(u8, arg, "--lib")) {
                 const eq = std.mem.indexOfScalar(u8, value, '=') orelse
                     fatal("'--lib' expects <name>=<file>, found '{s}'", .{value});
@@ -297,9 +323,9 @@ fn buildSetup(arena: std.mem.Allocator, io: Io, options: Options) !Setup {
     if (options.schema) |path| {
         const source = Io.Dir.cwd().readFileAllocOptions(io, path, arena, .unlimited, .of(u8), 0) catch |err|
             fatal("cannot read schema '{s}': {t}", .{ path, err });
-        // Schemas see `std` and `types`.
+        // Schemas see the libraries (for their types) and `types`.
         var schema_libraries: std.ArrayList(sdn.Module.Named) = .empty;
-        for (libraries) |lib| if (std.mem.eql(u8, lib.name, "std")) try schema_libraries.append(arena, lib);
+        for (libraries) |lib| if (!std.mem.eql(u8, lib.name, "types") and !std.mem.eql(u8, lib.name, "lib")) try schema_libraries.append(arena, lib);
         const types_lib = try arena.create(sdn.Module);
         types_lib.* = try sdn.createTypesLibrary(arena);
         try schema_libraries.append(arena, .{ .name = "types", .module = types_lib });

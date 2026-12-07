@@ -96,8 +96,21 @@ library, CLI (`sdn`), formatter and (later) language server in Zig 0.17.
   get the value view; without one, the value can't be converted.
 - `DataSource` is the first opaque type: init `file(path)`, value view the
   path (`schema.sourcePath`).
-- Library files can't declare opaque types yet; that comes with runner
-  descriptions (a runner's types must appear in its generated files).
+- Library files declare opaque types (declaration only; Zig implements):
+  `Path: lib.opaque{ inits{ file: lib.function{ params: [types.string] } },
+  methods{ join: lib.function{ params: [types.string], returns: lib.self } },
+  value: types.struct{ ... } }`. Inits return the type, methods get the
+  value first (implicitly), `lib.self` is the type inside its declaration.
+  `is` is an error there. The field name becomes the type's name.
+- Zig types map to opaque SDN types with `pub const sdn_type = &t` and
+  `pub fn fromOpaque(*const sdn.Opaque) T` (`sdn.eval`); `.file(...)`
+  resolves against `sdn_type`'s inits.
+- Fields with a type known from the schema (or `sdn.eval`'s `T`) resolve
+  `.file(...)` right away while evaluating (`Eval.Options.expected`,
+  `analysis.Options.expected`), so `"$out.dir"` works. Inits the type
+  doesn't have stay pending there (Zig decl literals resolve later).
+- The schema check checks values only known at run time by their type
+  (`expected an integer, found a string (known when the program runs)`).
 - Functions with declared `params` get their argument count checked by
   the evaluator (so native functions can index `args` safely).
 
@@ -162,6 +175,10 @@ src/
   libfile.zig     `lib` library, library files written in SDN, `--lib name=file`
   methods.zig     methods of lists, strings and objects (`xs.map(f)`)
   libgen.zig      writes loaded libraries as library files (`sdn lib <name>`)
+                  and schemas as schema files (`generateSchema`)
+  runner.zig      runner descriptions (`--sdn-describe`), loading them, globs
+  test_types.zig  a host library with an opaque `Path`, for tests
+examples/runner.zig  an example runner (`zig build example-runner`)
   analysis.zig    the steps every tool runs, incl. `std.schema`/`std.library`
   root.zig        public library module "sdn"
   main.zig        CLI: `sdn tokens|ast|check|fmt|convert <file>`
@@ -390,15 +407,33 @@ os: lib.module{ value: "linux", members{ theme: "dark" } }
   `--cmd path=<shell command>` (a function; arguments are passed to the
   command, lists/objects as JSON; stdout is the result), `--no-std`.
 
-## Libraries for CLI and LSP (planned)
-The CLI and LSP must know the host's libraries. Four ways:
-1. CLI args (`--set`, `--cmd`; done for check/convert).
-2. A library schema file, itself SDN, using a special library for
-   describing libraries.
-3. A dynamic library exporting a function that registers the libraries
-   (works for the CLI too).
-4. LSP and check are part of the sdn library, so a host program can start
-   them itself with its libraries.
+## Runners (programs reading SDN) and the LSP
+- A runner is an executable; with `--sdn-describe <dir>` it writes its
+  schema and libraries as SDN files: `description.sdn` (index, read with
+  `sdn.eval(runner.Index)`), `schema.sdn`, `libraries/<name>.sdn`. Zig
+  runners: `if (try sdn.runner.handleArgs(gpa, io, args[1..], .{ .schema =
+  sdn.schemaOf(Config), .libraries = libs })) return;`.
+- `sdn.schemaOf(T)`: schema from a Zig type (int ranges, optionals,
+  slices, enums, unions, Zig defaults as field defaults, `sdn_type`,
+  `pub const sdn_docs = .{ .field = "doc" }`; deep/recursive types end in
+  `any`).
+- Library files of a description may use the types of earlier libraries
+  (`libgen.generateWith` writes `use other` and `other.Path`); schema files
+  see the program's and configured libraries (`use pkg`, `pkg.Path`). The
+  analysis loads `std.library` before `std.schema` for that.
+- The LSP learns runners from the editor: `initializationOptions =
+  { runners = { { command = {...}, documents = { "**/package.sdn" } } } }`
+  or `sdn lsp --runner "<cmd>"` (all documents). It appends
+  `--sdn-describe <cache>/runners/<hash>` (cache: `$XDG_CACHE_HOME/sdn`,
+  `~/.cache/sdn`), loads the description (`runner.load`) and uses it like
+  program settings for documents matching the globs (`runner.matchesPath`:
+  relative patterns match at any directory). It watches a runner given as
+  a path and describes it again when it changes; errors go to
+  `window/showMessage`. A new description loads into a fresh arena; the
+  old one is freed after the documents were checked again.
+- Not done yet: the pass API for staged runners (evaluate again with more
+  functions implemented, query what is known).
+- Hosts can still embed the LSP (`sdn_lsp.runStdio`) with their libraries.
 
 ## Conventions
 - `zig build test` must pass. Formatter tests also check idempotency.

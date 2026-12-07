@@ -40,9 +40,21 @@ pub const Result = struct {
 
 /// Writes `lib` (imported as `name`) as a formatted library file.
 pub fn generate(arena: Allocator, name: []const u8, lib: *const Module) Allocator.Error!Result {
+    return generateWith(arena, name, lib, &.{});
+}
+
+/// Like `generate`; opaque types of `others` are written by their path,
+/// with a `use` for their library (library files see the libraries loaded
+/// before them).
+pub fn generateWith(arena: Allocator, name: []const u8, lib: *const Module, others: []const Module.Named) Allocator.Error!Result {
+    var body: Writer.Allocating = .init(arena);
+    var g: Generator = .{ .arena = arena, .out = &body };
+    try g.collectTypes(lib, "");
+    for (others) |other| try g.collectTypes(other.module, other.name);
+    g.members(lib, 0) catch return error.OutOfMemory;
     var out: Writer.Allocating = .init(arena);
-    var g: Generator = .{ .arena = arena, .out = &out };
-    g.write(name, lib) catch return error.OutOfMemory;
+    g.header(&out.writer, name, lib, others) catch return error.OutOfMemory;
+    out.writer.writeAll(body.written()) catch return error.OutOfMemory;
 
     // Format it like `sdn fmt`, then find the names in the result.
     const raw = try arena.dupeSentinel(u8, out.written(), 0);
@@ -59,6 +71,24 @@ pub fn generate(arena: Allocator, name: []const u8, lib: *const Module) Allocato
     var path: std.ArrayList([]const u8) = .empty;
     try collectPositions(arena, &tree, tree.rootItems(), &path, &positions);
     return .{ .text = formatted, .positions = positions.items };
+}
+
+/// Writes `t` (a struct) as a formatted schema file. Opaque types of
+/// `libraries` are written by their path, with a `use` for their library.
+pub fn generateSchema(arena: Allocator, t: *const Type, libraries: []const Module.Named) Allocator.Error![]const u8 {
+    var body: Writer.Allocating = .init(arena);
+    var g: Generator = .{ .arena = arena, .out = &body };
+    for (libraries) |lib| try g.collectTypes(lib.module, lib.name);
+    var out: Writer.Allocating = .init(arena);
+    g.writeSchema(&out.writer, t, libraries) catch return error.OutOfMemory;
+
+    const raw = try arena.dupeSentinel(u8, out.written(), 0);
+    var tree = try Ast.parse(arena, raw);
+    var report: render.Report = .{};
+    return render.format(arena, &tree, &report) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => out.written(),
+    };
 }
 
 /// The positions of the field names in a library file: root fields, nested
@@ -100,6 +130,58 @@ const Generator = struct {
     out: *Writer.Allocating,
     positions: std.ArrayList(Position) = .empty,
     path: std.ArrayList([]const u8) = .empty,
+    /// Where opaque types are declared: `Path`, `fs.Path`, `pkg.Path`.
+    type_paths: std.AutoHashMapUnmanaged(*const Type, Located) = .empty,
+    /// The opaque type being declared: written as `lib.self`.
+    self: ?*const Type = null,
+    /// Libraries whose types were written (for `use` lines in schemas).
+    used_libraries: std.StringHashMapUnmanaged(void) = .empty,
+
+    const Located = struct { path: []const u8, library: []const u8 };
+
+    /// Records the paths of the opaque types in `lib`.
+    fn collectTypes(g: *Generator, lib: *const Module, prefix: []const u8) Allocator.Error!void {
+        const library = if (std.mem.indexOfScalar(u8, prefix, '.')) |dot| prefix[0..dot] else prefix;
+        for (lib.members.keys(), lib.members.values()) |name, member| {
+            const path = if (prefix.len == 0) name else try std.fmt.allocPrint(g.arena, "{s}.{s}", .{ prefix, name });
+            switch (member.value) {
+                .type => |t| if (t.kind == .@"opaque" and !g.type_paths.contains(t)) {
+                    try g.type_paths.put(g.arena, t, .{ .path = path, .library = library });
+                },
+                .module => |nested| try g.collectTypes(nested, path),
+                else => {},
+            }
+        }
+    }
+
+    /// The fields of `t` go to the generator's output, then `out` gets the
+    /// header with the `use` lines and that body.
+    fn writeSchema(g: *Generator, out: *Writer, t: *const Type, libraries: []const Module.Named) Error!void {
+        const fields = switch (t.kind) {
+            .@"struct" => |fields| fields,
+            else => &[_]Type.Field{.{ .name = "value", .type = t }},
+        };
+        for (fields) |f| {
+            try g.w().writeByte('\n');
+            try g.docLines(f.doc, "///", 0);
+            try convert.writeSdnName(g.w(), f.name);
+            try g.w().writeAll(": ");
+            try g.fieldType(&f, 0);
+            try g.w().writeByte('\n');
+        }
+        if (t.doc.len != 0) try g.docLinesTo(out, t.doc, "//!");
+        try out.writeAll("use types\n");
+        // The libraries whose types are used.
+        for (libraries) |lib| if (g.used_libraries.contains(lib.name)) try out.print("use {s}\n", .{lib.name});
+        try out.writeAll(g.out.written());
+    }
+
+    fn docLinesTo(_: *Generator, out: *Writer, text: []const u8, prefix: []const u8) Error!void {
+        var it = std.mem.splitScalar(u8, text, '\n');
+        while (it.next()) |line| {
+            if (line.len == 0) try out.print("{s}\n", .{prefix}) else try out.print("{s} {s}\n", .{ prefix, line });
+        }
+    }
 
     const Error = Writer.Error || Allocator.Error;
 
@@ -121,17 +203,22 @@ const Generator = struct {
         }
     }
 
-    fn write(g: *Generator, name: []const u8, lib: *const Module) Error!void {
-        try g.docLines(lib.doc, "//!", 0);
-        if (lib.doc.len != 0) try g.w().writeAll("//!\n");
-        try g.w().print("//! Generated from the library `{s}`. Functions are implemented by the\n//! program that provides it.\n", .{name});
-        try g.w().writeAll("use lib\nuse types\n");
-        if (lib.value) |own| {
-            try g.w().writeAll("\n// The library's own value:\n// ");
-            try g.value(own, 0);
-            try g.w().writeByte('\n');
+    /// The doc, `use` lines and the library's own value (as a comment).
+    fn header(g: *Generator, out: *Writer, name: []const u8, lib: *const Module, others: []const Module.Named) Error!void {
+        if (lib.doc.len != 0) {
+            try g.docLinesTo(out, lib.doc, "//!");
+            try out.writeAll("//!\n");
         }
-        try g.members(lib, 0);
+        try out.print("//! Generated from the library `{s}`. Functions are implemented by the\n//! program that provides it.\n", .{name});
+        try out.writeAll("use lib\nuse types\n");
+        for (others) |other| if (g.used_libraries.contains(other.name)) try out.print("use {s}\n", .{other.name});
+        if (lib.value) |own| {
+            // Written by the generator's value writer into a scratch buffer.
+            var scratch: Writer.Allocating = .init(g.arena);
+            var inner: Generator = .{ .arena = g.arena, .out = &scratch };
+            try inner.value(own, 0);
+            try out.print("\n// The library's own value:\n// {s}\n", .{scratch.written()});
+        }
     }
 
     fn members(g: *Generator, lib: *const Module, depth: usize) Error!void {
@@ -174,6 +261,14 @@ const Generator = struct {
                     try g.indent(depth);
                     try g.w().writeAll("}");
                 },
+                // The declaration of an opaque type (not an alias of one).
+                .type => |t| if (t.kind == .@"opaque" and g.isDeclaredAt(t)) {
+                    try g.w().writeAll(": ");
+                    try g.opaqueDeclaration(t, depth);
+                } else {
+                    try g.w().writeAll(": ");
+                    try g.typeExpr(t, depth);
+                },
                 else => {
                     try g.w().writeAll(": ");
                     try g.value(member.value, depth);
@@ -181,6 +276,67 @@ const Generator = struct {
             }
             try g.w().writeAll(if (depth == 0) "\n" else ",\n");
         }
+    }
+
+    /// Whether `t` is declared at the member being written.
+    fn isDeclaredAt(g: *Generator, t: *const Type) bool {
+        const located = g.type_paths.get(t) orelse return false;
+        var buffer: [256]u8 = undefined;
+        var fba: std.heap.FixedBufferAllocator = .init(&buffer);
+        const here = std.mem.join(fba.allocator(), ".", g.path.items) catch return false;
+        return std.mem.eql(u8, located.path, here);
+    }
+
+    /// `lib.opaque{ inits{ ... }, methods{ ... }, value: T }`.
+    fn opaqueDeclaration(g: *Generator, t: *const Type, depth: usize) Error!void {
+        const out = g.w();
+        const outer = g.self;
+        g.self = t;
+        defer g.self = outer;
+        const info = t.kind.@"opaque";
+        try out.writeAll("lib.opaque{\n");
+        for ([_][]const u8{ "inits", "methods" }) |group| {
+            const list = if (group[0] == 'i') t.inits else info.methods;
+            if (list.len == 0) continue;
+            try g.indent(depth + 1);
+            try out.print("{s}{{\n", .{group});
+            for (list) |m| {
+                try g.docLines(m.doc, "///", depth + 2);
+                try g.indent(depth + 2);
+                try convert.writeSdnName(out, m.name);
+                try out.writeAll(": ");
+                if (m.value == .function) {
+                    const f = m.value.function;
+                    // Inits return the type; methods get the value first.
+                    const params = if (f.params) |p| (if (group[0] == 'm' and p.len > 0) p[1..] else p) else &[_]*const Type{};
+                    try out.writeAll("lib.function{ params: [");
+                    for (params, 0..) |p, i| {
+                        try out.writeAll(if (i == 0) " " else ", ");
+                        try g.typeExpr(p, depth + 2);
+                    }
+                    try out.writeAll(if (params.len == 0) "]" else " ]");
+                    if (group[0] == 'm') if (f.returns) |r| {
+                        try out.writeAll(", returns: ");
+                        try g.typeExpr(r, depth + 2);
+                    };
+                    try out.writeAll(" }");
+                } else {
+                    try out.writeAll("null // a constant: ");
+                    try g.value(m.value, depth + 2);
+                }
+                try out.writeAll(",\n");
+            }
+            try g.indent(depth + 1);
+            try out.writeAll("},\n");
+        }
+        if (info.value_type) |vt| {
+            try g.indent(depth + 1);
+            try out.writeAll("value: ");
+            try g.typeExpr(vt, depth + 1);
+            try out.writeAll(",\n");
+        }
+        try g.indent(depth);
+        try out.writeAll("}");
     }
 
     fn value(g: *Generator, v: Value, depth: usize) Error!void {
@@ -362,9 +518,14 @@ const Generator = struct {
                 }
                 try out.writeAll("}");
             },
-            // Declaring opaque types in library files comes with runner
-            // descriptions.
-            .@"opaque" => try out.print("types.any // {s}", .{if (t.name.len != 0) t.name else "an opaque type"}),
+            .@"opaque" => if (g.self == t) {
+                try out.writeAll("lib.self");
+            } else if (g.type_paths.get(t)) |located| {
+                if (located.library.len != 0) try g.used_libraries.put(g.arena, located.library, {});
+                try out.writeAll(located.path);
+            // Not from a known library: only "any value" can be written (a
+            // `//` comment would swallow the rest of the line).
+            } else try out.writeAll("types.any"),
         }
     }
 };
@@ -375,6 +536,66 @@ const Generator = struct {
 const testing = std.testing;
 const stdlib = @import("stdlib.zig");
 const libfile = @import("libfile.zig");
+
+test "opaque types round trip through library files" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var types_lib = try schema.createTypesLibrary(testing.allocator);
+    defer types_lib.deinit(testing.allocator);
+    var lib_lib = try libfile.createLibLibrary(testing.allocator);
+    defer lib_lib.deinit(testing.allocator);
+    const builtins: []const Module.Named = &.{ .{ .name = "types", .module = &types_lib }, .{ .name = "lib", .module = &lib_lib } };
+
+    // A host library implemented in Zig, written as a declaration.
+    var host = try @import("test_types.zig").Path.module(testing.allocator);
+    defer host.deinit(testing.allocator);
+    const result = try generate(a, "host", &host);
+    try testing.expect(std.mem.indexOf(u8, result.text,
+        \\Path: lib.opaque{
+        \\  inits{
+        \\    /// A file path.
+        \\    file: lib.function{ params: [ types.string ] },
+        \\  },
+        \\  methods{
+        \\    join: lib.function{ params: [ types.string ], returns: lib.self },
+        \\  },
+        \\  value: types.struct{
+        \\    dir: types.string,
+        \\    name: types.string,
+        \\  },
+        \\}
+    ) != null);
+    try testing.expect(std.mem.indexOf(u8, result.text, "open: lib.function{ params: [ Path ], returns: types.string }") != null);
+
+    // It loads again, with the same shape.
+    var message: []const u8 = "";
+    const loaded = libfile.load(a, try a.dupeSentinel(u8, result.text, 0), "host.sdn", builtins, &message) catch |err| {
+        std.debug.print("{s}\n{s}\n", .{ message, result.text });
+        return err;
+    };
+    const path_type = loaded.get("Path").?.value.type;
+    try testing.expectEqualStrings("Path", path_type.name);
+    try testing.expect(path_type.kind.@"opaque".findMethod("join").?.value.function.returns.? == path_type);
+    try testing.expect(loaded.get("open").?.value.function.params.?[0] == path_type);
+
+    // A schema using the type names it through its library.
+    const s: Type = .@"struct"("", &.{
+        .{ .name = "src", .type = path_type, .doc = "The source." },
+        .{ .name = "port", .type = &comptime Type.int(.{ .min = 1 }), .default = &.{ .int = 80 } },
+    });
+    const text = try generateSchema(a, &s, &.{.{ .name = "host", .module = loaded }});
+    try testing.expectEqualStrings(
+        \\use types
+        \\use host
+        \\
+        \\/// The source.
+        \\src: host.Path
+        \\
+        \\port: types.int{ min: 1 } orelse 80
+        \\
+    , text);
+}
 
 test "generated std is a valid library file" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);

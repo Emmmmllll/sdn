@@ -8,7 +8,7 @@ const Value = value_types.Value;
 
 /// A host library with an opaque type `Path`, for the tests.
 pub const Path = struct {
-    const Data = struct { dir: []const u8, name: []const u8 };
+    pub const Data = struct { dir: []const u8, name: []const u8 };
 
     const view_type: value_types.Type = .@"struct"("", &.{
         .{ .name = "dir", .type = &.string },

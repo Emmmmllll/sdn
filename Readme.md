@@ -109,6 +109,32 @@ use std.library{
 These can be overwritten by the runtime, however they are used by default and
 an easy way to configure the lsp without changing the lsp arguments
 
+### Runners
+A program that reads SDN files with its own schema and libraries (a
+"runner") can describe them for the language server. It answers
+`--sdn-describe <dir>` by writing them as SDN files; in Zig that is one call:
+
+```zig
+if (try sdn.runner.handleArgs(gpa, io, args[1..], .{
+    .schema = sdn.schemaOf(Config),
+    .libraries = &.{.{ .name = "pkg", .module = &pkg_lib }},
+})) return;
+```
+
+The editor tells the language server which runner reads which documents:
+
+```lua
+init_options = {
+  runners = { { command = { "zig-out/bin/my-app" }, documents = { "**/package.sdn" } } },
+},
+```
+
+The server runs the runner, uses its schema and libraries for those
+documents and runs it again when the executable changes. Functions of the
+runner aren't run in the editor: their results are typed values that are
+only known when the program runs. See `examples/runner.zig`
+(`zig build example-runner`).
+
 ### Neovim 0.12 or higher
 in `ide/nvim` are parts that can be added to the neovim config for lsp support
 

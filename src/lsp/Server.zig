@@ -6,6 +6,14 @@
 //! Host programs can start the server with their own libraries:
 //!
 //!     try sdn_lsp.runStdio(gpa, io, .{ .libraries = my_libraries });
+//!
+//! Or the editor names runners in `initializationOptions`:
+//!
+//!     { "runners": [ { "command": ["pckr"], "documents": ["**/package.sdn"] } ] }
+//!
+//! The server runs `pckr --sdn-describe <dir>` (see `sdn.runner`) and uses
+//! the described schema and libraries for matching documents. It runs it
+//! again when the runner's executable changes.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -29,12 +37,44 @@ documents: std.StringArrayHashMapUnmanaged(*ide.Document) = .empty,
 encoding: offsets.Encoding = .@"utf-16",
 /// Whether the client can watch files for us (`workspace/didChangeWatchedFiles`).
 can_watch_files: bool = false,
+/// Runners from the options and the editor's `initializationOptions`.
+runners: std.ArrayList(Runner) = .empty,
+/// Holds the runner configuration.
+config_arena: std.heap.ArenaAllocator,
+cache_dir: []const u8,
+/// A problem with the editor's configuration, shown once initialized.
+config_error: ?[]const u8 = null,
 
 pub const Options = struct {
     /// Libraries documents can `use`. Must outlive the server.
     libraries: []const sdn.Module.Named = &.{},
     /// A schema for all documents. Their own schemas have no effect then.
     schema: ?*const sdn.Type = null,
+    /// Runners, e.g. from the command line; editors can add more.
+    runners: []const RunnerConfig = &.{},
+    /// Where runner descriptions are written, e.g. `~/.cache/sdn`.
+    cache_dir: []const u8 = ".sdn-cache",
+};
+
+pub const RunnerConfig = struct {
+    /// The program and its arguments; `--sdn-describe <dir>` is appended.
+    command: []const []const u8,
+    /// Glob patterns of the documents it reads (`**/package.sdn`).
+    documents: []const []const u8 = &.{"**"},
+};
+
+const Runner = struct {
+    config: RunnerConfig,
+    /// Where its description is written.
+    dir: []const u8,
+    /// The executable, watched for changes; null if it is looked up in PATH.
+    executable: ?[]const u8,
+    /// Holds `loaded` and `libraries`; replaced when the runner is
+    /// described again (documents use them until then).
+    arena: std.heap.ArenaAllocator,
+    loaded: ?sdn.runner.Loaded = null,
+    /// The server's libraries and the runner's, for its documents.
+    libraries: []const sdn.Module.Named = &.{},
 };
 
 /// Runs the server until the client sends `exit`.
@@ -46,8 +86,11 @@ pub fn run(gpa: Allocator, io: std.Io, transport: *lsp.Transport, options: Optio
         .libraries = options.libraries,
         .schema = options.schema,
         .builtins = .{ .types = try sdn.createTypesLibrary(gpa), .lib = try sdn.libfile.createLibLibrary(gpa) },
+        .config_arena = .init(gpa),
+        .cache_dir = options.cache_dir,
     };
     defer server.deinit();
+    for (options.runners) |config| try server.addRunner(config);
     try lsp.basic_server.run(io, gpa, transport, &server, std.log.err);
 }
 
@@ -59,6 +102,9 @@ pub fn runStdio(gpa: Allocator, io: std.Io, options: Options) !void {
 }
 
 fn deinit(server: *Server) void {
+    for (server.runners.items) |*r| r.arena.deinit();
+    server.runners.deinit(server.gpa);
+    server.config_arena.deinit();
     server.builtins.types.deinit(server.gpa);
     server.builtins.lib.deinit(server.gpa);
     for (server.documents.keys(), server.documents.values()) |uri, doc| {
@@ -72,6 +118,7 @@ fn deinit(server: *Server) void {
 // Lifecycle
 
 pub fn initialize(server: *Server, _: Allocator, params: types.InitializeParams) types.InitializeResult {
+    if (params.initializationOptions) |init_options| server.readInitOptions(init_options);
     if (params.capabilities.workspace) |workspace| if (workspace.didChangeWatchedFiles) |watched| {
         server.can_watch_files = watched.dynamicRegistration orelse false;
     };
@@ -114,11 +161,17 @@ pub fn initialize(server: *Server, _: Allocator, params: types.InitializeParams)
     };
 }
 
-/// Asks the client to report changes of SDN files, so documents are
-/// re-checked when a schema or library file they use changes on disk.
+/// Describes the runners, then asks the client to report changes of SDN
+/// files and runner executables, so documents are re-checked when a schema
+/// or library file they use changes on disk.
 pub fn initialized(server: *Server, arena: Allocator, _: lsp.ParamsType("initialized")) !void {
+    if (server.config_error) |message| try server.showMessage(arena, .Error, message);
+    for (server.runners.items) |*r| try server.describeRunner(arena, r);
     if (!server.can_watch_files) return;
     const Watcher = struct { globPattern: []const u8 };
+    var watchers: std.ArrayList(Watcher) = .empty;
+    try watchers.append(arena, .{ .globPattern = "**/*.sdn" });
+    for (server.runners.items) |r| if (r.executable) |path| try watchers.append(arena, .{ .globPattern = path });
     const Registration = struct {
         id: []const u8,
         method: []const u8,
@@ -133,7 +186,7 @@ pub fn initialized(server: *Server, arena: Allocator, _: lsp.ParamsType("initial
         .{ .registrations = &.{.{
             .id = "sdn-watch-files",
             .method = "workspace/didChangeWatchedFiles",
-            .registerOptions = .{ .watchers = &.{.{ .globPattern = "**/*.sdn" }} },
+            .registerOptions = .{ .watchers = watchers.items },
         }} },
         .{},
     );
@@ -142,8 +195,89 @@ pub fn initialized(server: *Server, arena: Allocator, _: lsp.ParamsType("initial
 pub fn @"workspace/didChangeWatchedFiles"(server: *Server, arena: Allocator, params: lsp.ParamsType("workspace/didChangeWatchedFiles")) !void {
     for (params.changes) |change| {
         const path = try filePath(arena, change.uri) orelse continue;
+        // A rebuilt runner describes itself again.
+        for (server.runners.items) |*r| if (r.executable) |executable| {
+            if (std.mem.eql(u8, executable, path)) try server.describeRunner(arena, r);
+        };
         try server.refreshDependents(arena, path, null);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Runners
+
+fn addRunner(server: *Server, config: RunnerConfig) !void {
+    if (config.command.len == 0) return;
+    const a = server.config_arena.allocator();
+    const program = config.command[0];
+    // A path is watched; a bare name is looked up in PATH by the system.
+    const executable = if (std.mem.indexOfScalar(u8, program, '/') != null) try std.fs.path.resolveAlloc(a, &.{program}) else null;
+    try server.runners.append(server.gpa, .{
+        .config = config,
+        .dir = try sdn.runner.descriptionDir(a, server.cache_dir, config.command),
+        .executable = executable,
+        .arena = .init(server.gpa),
+    });
+}
+
+/// `initializationOptions`: `{ "runners": [ { "command": [...], "documents": [...] } ] }`.
+fn readInitOptions(server: *Server, value: std.json.Value) void {
+    const a = server.config_arena.allocator();
+    const InitOptions = struct { runners: []const RunnerConfig = &.{} };
+    const parsed = std.json.parseFromValueLeaky(InitOptions, a, value, .{ .ignore_unknown_fields = true }) catch |err| {
+        server.config_error = std.fmt.allocPrint(a, "sdn: invalid initializationOptions ({t}); expected {{ runners: [ {{ command: [...], documents: [...] }} ] }}", .{err}) catch null;
+        return;
+    };
+    for (parsed.runners) |config| server.addRunner(config) catch {
+        server.config_error = "sdn: out of memory while reading the runners";
+    };
+}
+
+/// Runs `<command> --sdn-describe <dir>` and loads the description. Then
+/// the documents it reads are checked again.
+fn describeRunner(server: *Server, arena: Allocator, r: *Runner) !void {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, r.config.command);
+    try argv.appendSlice(arena, &.{ sdn.runner.describe_option, r.dir });
+    const result = std.process.run(arena, server.io, .{ .argv = argv.items }) catch |err| {
+        return server.showMessage(arena, .Error, try std.fmt.allocPrint(arena, "sdn: cannot run the runner '{s}': {t}", .{ r.config.command[0], err }));
+    };
+    if (!result.term.success()) {
+        return server.showMessage(arena, .Error, try std.fmt.allocPrint(arena, "sdn: the runner '{s}' failed: {s}", .{ r.config.command[0], std.mem.trim(u8, result.stderr, " \r\n") }));
+    }
+    // Loaded into a new arena: documents keep using the old description
+    // until they are checked again below, or if loading fails.
+    var new_arena: std.heap.ArenaAllocator = .init(server.gpa);
+    var message: []const u8 = "";
+    const loaded = sdn.runner.load(new_arena.allocator(), server.io, r.dir, server.libraries, &message) catch |err| {
+        new_arena.deinit();
+        return server.showMessage(arena, .Error, try std.fmt.allocPrint(arena, "sdn: cannot load the description of '{s}': {s}", .{ r.config.command[0], if (message.len != 0) message else @errorName(err) }));
+    };
+    var old_arena = r.arena;
+    defer old_arena.deinit();
+    r.arena = new_arena;
+    r.loaded = loaded;
+    r.libraries = try std.mem.concat(r.arena.allocator(), sdn.Module.Named, &.{ server.libraries, loaded.libraries });
+    // Its documents get the new schema and libraries.
+    var matching: std.ArrayList(struct { []const u8, []const u8 }) = .empty;
+    for (server.documents.keys(), server.documents.values()) |uri, doc| {
+        const path = try filePath(arena, uri) orelse continue;
+        if (server.runnerFor(path) != r) continue;
+        try matching.append(arena, .{ try arena.dupe(u8, uri), try arena.dupe(u8, doc.source) });
+    }
+    for (matching.items) |m| try server.setDocument(arena, m[0], m[1]);
+}
+
+/// The first runner whose document patterns match `path`.
+fn runnerFor(server: *Server, path: []const u8) ?*Runner {
+    for (server.runners.items) |*r| {
+        for (r.config.documents) |pattern| if (sdn.runner.matchesPath(pattern, path)) return r;
+    }
+    return null;
+}
+
+fn showMessage(server: *Server, arena: Allocator, kind: types.window.MessageType, message: []const u8) !void {
+    try server.transport.writeNotification(server.io, arena, "window/showMessage", types.window.ShowMessageParams, .{ .type = kind, .message = message }, .{});
 }
 
 pub fn shutdown(_: *Server, _: Allocator, _: void) ?void {
@@ -222,10 +356,18 @@ fn readFile(context: ?*anyopaque, arena: Allocator, path: []const u8) anyerror![
 
 fn setDocument(server: *Server, arena: Allocator, uri: []const u8, text: []const u8) !void {
     // Paths in `std.schema` and `std.library` are relative to the document's directory.
-    const base_dir = if (try filePath(arena, uri)) |path| std.fs.path.dirname(path) orelse "." else ".";
+    const path = try filePath(arena, uri);
+    const base_dir = if (path) |p| std.fs.path.dirname(p) orelse "." else ".";
+    // A runner's schema and libraries count like the program's.
+    var libraries = server.libraries;
+    var schema = server.schema;
+    if (path) |p| if (server.runnerFor(p)) |r| if (r.loaded) |loaded| {
+        libraries = r.libraries;
+        if (loaded.schema) |s| schema = s;
+    };
     const doc = try ide.Document.init(server.gpa, text, .{
-        .libraries = server.libraries,
-        .schema = server.schema,
+        .libraries = libraries,
+        .schema = schema,
         .files = .{ .context = server, .read = readFile },
         .base_dir = base_dir,
         .builtins_by_use = true,

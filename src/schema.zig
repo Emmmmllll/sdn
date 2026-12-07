@@ -90,6 +90,7 @@ pub fn compatible(actual: *const Type, expected: *const Type) bool {
         .optional => |child| actual.kind == .optional or compatible(actual, child),
         .number => actual.kind == .int or actual.kind == .float or actual.kind == .number,
         .float => actual.kind == .float or actual.kind == .int,
+        .@"opaque" => actual == expected,
         else => std.meta.activeTag(actual.kind) == std.meta.activeTag(expected.kind),
     };
 }
@@ -328,25 +329,25 @@ pub fn sourcePath(value: Value) ?[]const u8 {
 /// Resolves pending inits in `value` against `t`, also inside lists,
 /// objects and optionals: `{ a: .file("x") }` for `map(DataSource)`.
 /// Everything else is left for the check.
-pub fn resolveInits(ctx: *Context, value: Value, t: *const Type) Error!Value {
-    if (try resolveInit(ctx, value, t)) |created| return created;
+pub fn resolveInits(ctx: *Context, value: Value, t: *const Type, missing: Missing) Error!Value {
+    if (try resolveInit(ctx, value, t, missing)) |created| return created;
     const v = value.resolved();
     switch (t.kind) {
-        .optional => |inner| return if (v == .null) v else resolveInits(ctx, v, inner),
+        .optional => |inner| return if (v == .null) v else resolveInits(ctx, v, inner, missing),
         .list => |item| if (v == .list) {
             const items = try ctx.arena.alloc(Value, v.list.len);
-            for (v.list, items) |x, *out| out.* = try resolveInits(ctx, x, item);
+            for (v.list, items) |x, *out| out.* = try resolveInits(ctx, x, item, missing);
             return .{ .list = items };
         },
         .map => |item| if (v == .object) {
             const fields = try ctx.arena.dupe(Value.Field, v.object);
-            for (fields) |*f| f.value = try resolveInits(ctx, f.value, item);
+            for (fields) |*f| f.value = try resolveInits(ctx, f.value, item, missing);
             return .{ .object = fields };
         },
         .@"struct" => |struct_fields| if (v == .object) {
             const fields = try ctx.arena.dupe(Value.Field, v.object);
             for (fields) |*f| for (struct_fields) |sf| {
-                if (std.mem.eql(u8, sf.name, f.name)) f.value = try resolveInits(ctx, f.value, sf.type);
+                if (std.mem.eql(u8, sf.name, f.name)) f.value = try resolveInits(ctx, f.value, sf.type, missing);
             };
             return .{ .object = fields };
         },
@@ -358,7 +359,15 @@ pub fn resolveInits(ctx: *Context, value: Value, t: *const Type) Error!Value {
 /// Resolves `.name(args)` or `.name` against the inits of `t` (or of the
 /// type inside an optional). Returns null if `value` isn't one of those or
 /// `t` has no such init; a failing init call fails.
-pub fn resolveInit(ctx: *Context, value: Value, t: *const Type) Error!?Value {
+/// What to do with `.name(args)` when the type has no init `name`.
+pub const Missing = enum {
+    /// An error.
+    fail,
+    /// Leave it, e.g. for a Zig decl literal that `sdn.eval` resolves later.
+    keep,
+};
+
+pub fn resolveInit(ctx: *Context, value: Value, t: *const Type, missing: Missing) Error!?Value {
     const name, const args: ?[]const Value = switch (value) {
         .init_call => |call| .{ call.name, call.args },
         .enum_literal => |name| .{ name, null },
@@ -368,7 +377,7 @@ pub fn resolveInit(ctx: *Context, value: Value, t: *const Type) Error!?Value {
     while (target.kind == .optional) target = target.kind.optional;
     const init = target.findInit(name) orelse {
         // An enum literal may be a value of an enum type instead.
-        if (args == null) return null;
+        if (args == null or missing == .keep) return null;
         return ctx.fail("{s} has no init '{s}'", .{ describe(target), name });
     };
     if (init.value == .function) {
@@ -470,12 +479,15 @@ const Checker = struct {
 
     fn check(c: *Checker, raw: Value, t: *const Type) Allocator.Error!Value {
         var v = raw.resolved();
-        // Only known when the program runs: nothing to check yet.
-        if (v == .unknown) return v;
+        // Only known when the program runs: only its type can be checked.
+        if (v == .unknown) {
+            if (!compatible(v.unknown, t)) try c.issue("expected {s}, found {s} (known when the program runs)", .{ describe(t), describe(v.unknown) });
+            return v;
+        }
         // `.file("x")` meets its type here.
         if (v == .init_call or v == .enum_literal) {
             var ctx: Context = .{ .arena = c.arena };
-            const created = resolveInit(&ctx, v, t) catch |err| switch (err) {
+            const created = resolveInit(&ctx, v, t, .fail) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.CallFailed => {
                     try c.issue("{s}", .{ctx.message orelse "the init failed"});

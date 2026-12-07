@@ -47,6 +47,10 @@ pub const Result = struct {
 
 pub const Options = struct {
     libraries: []const Module.Named = &.{},
+    /// The type of the document (its schema), if known: `.file(...)` in a
+    /// field with a known type is resolved right away, so the document can
+    /// use the result (`"$out.dir"`).
+    expected: ?*const value_types.Type = null,
 };
 
 /// Evaluates the whole document. Values and messages are allocated in `arena`.
@@ -155,6 +159,8 @@ const Evaluator = struct {
     frame: ?*const Frame = null,
     /// How deeply lambdas are being called, to stop endless recursion.
     depth: usize = 0,
+    /// The parent of each node, computed when `options.expected` is used.
+    parents: ?[]Node.Index = null,
     lambda_calls: []LambdaCall = &.{},
     errors: std.ArrayList(Error) = .empty,
 
@@ -210,12 +216,51 @@ const Evaluator = struct {
         defer e.directive_call = outer_directive;
         e.directive_call = if (e.tag(decl) == .use_directive) value_node else null;
         const result = if (value_node != 0) e.evalExpr(value_node) else e.importLibrary(name_token);
-        const value = result catch |err| {
+        var value = result catch |err| {
             e.slots[decl] = .failed;
             return err;
         };
+        // `.file(...)` meets the field's type from the schema.
+        if (e.options.expected != null and e.tag(decl) == .field) if (try e.fieldType(decl)) |t| {
+            var ctx: value_types.Context = .{ .arena = e.arena, .evaluator = e };
+            value = schema.resolveInits(&ctx, value, t, .keep) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.CallFailed => {
+                    e.slots[decl] = .failed;
+                    return e.fail(name_token, "{s}", .{ctx.message orelse "init failed"});
+                },
+            };
+        };
         e.slots[decl] = .{ .done = value };
         return value;
+    }
+
+    /// The type a `field` node has in `options.expected`, if known.
+    fn fieldType(e: *Evaluator, field: Node.Index) EvalError!?*const value_types.Type {
+        const parents = e.parents orelse blk: {
+            const parents = try e.arena.alloc(Node.Index, e.tree.nodes.len);
+            @memset(parents, 0);
+            setParents(e.tree, parents, 0);
+            e.parents = parents;
+            break :blk parents;
+        };
+        const container = parents[field];
+        const base = if (container == 0) e.options.expected.? else blk: {
+            if (e.tag(container) != .object) return null;
+            const owner = parents[container];
+            if (owner == 0 or e.tag(owner) != .field) return null;
+            break :blk try e.fieldType(owner) orelse return null;
+        };
+        var t = base;
+        while (t.kind == .optional) t = t.kind.optional;
+        const name = e.nameOf(e.mainToken(field));
+        return switch (t.kind) {
+            .@"struct" => |fields| for (fields) |f| {
+                if (std.mem.eql(u8, f.name, name)) break f.type;
+            } else null,
+            .map => |element| element,
+            else => null,
+        };
     }
 
     fn importLibrary(e: *Evaluator, name_token: TokenIndex) EvalError!Value {
@@ -556,7 +601,7 @@ const Evaluator = struct {
             const resolved_args = try e.arena.dupe(Value, args);
             for (resolved_args, 0..) |*arg, i| {
                 if (i >= params.len) break;
-                arg.* = schema.resolveInits(&ctx, arg.*, params[i]) catch |err| switch (err) {
+                arg.* = schema.resolveInits(&ctx, arg.*, params[i], .fail) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.CallFailed => return e.fail(token, "{s}", .{ctx.message orelse "init failed"}),
                 };
@@ -797,6 +842,14 @@ const Evaluator = struct {
         }
     }
 };
+
+fn setParents(tree: *const Ast, parents: []Node.Index, node: Node.Index) void {
+    var it = tree.children(node);
+    while (it.next()) |child| {
+        parents[child] = node;
+        setParents(tree, parents, child);
+    }
+}
 
 /// `Function.call` of lambdas.
 fn callClosure(ctx: *value_types.Context, args: []const Value) value_types.Error!Value {

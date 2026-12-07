@@ -127,6 +127,7 @@ pub fn eval(comptime T: type, gpa: Allocator, source: [:0]const u8, options: Opt
     const result = try analysis.analyze(a, source, .{
         .libraries = libraries.items,
         .ignore_document_schema = true,
+        .expected = schemaOf(T),
         .ignore_document_libraries = options.ignore_document_libraries,
         .files = options.files,
         .base_dir = options.base_dir,
@@ -162,6 +163,184 @@ pub fn eval(comptime T: type, gpa: Allocator, source: [:0]const u8, options: Opt
 
 /// Converts an evaluated value into `T` without a document, e.g. for values
 /// from libraries. Memory is allocated in `arena`.
+/// The schema type for reading documents into `T` with `sdn.eval`, e.g. for
+/// a runner's description or the language server. Zig default values become
+/// field defaults. A type can bring its own SDN type with
+/// `pub const sdn_type: *const sdn.Type`, and field docs with
+/// `pub const sdn_docs = .{ .field = "doc" }`.
+pub fn schemaOf(comptime T: type) *const Type {
+    return comptime typePtr(T, 0);
+}
+
+/// The type of `T`: its own `sdn_type` (kept as the same pointer, so
+/// opaque types are recognized), or one derived from it. Deeply nested
+/// (e.g. recursive) types end in `any`.
+fn typePtr(comptime T: type, comptime depth: usize) *const Type {
+    if (hasSdnType(T)) return T.sdn_type;
+    if (depth > 12) return &.any;
+    return staticType(typeOf(T, depth + 1));
+}
+
+const Type = value_types.Type;
+
+fn staticType(comptime t: Type) *const Type {
+    return &struct {
+        const value = t;
+    }.value;
+}
+
+fn staticValue(comptime v: Value) *const Value {
+    return &struct {
+        const value = v;
+    }.value;
+}
+
+fn typeOf(comptime T: type, comptime depth: usize) Type {
+    if (T == Value) return .any;
+    if (T == Value.Quantity) return .quantity(.{});
+    return switch (@typeInfo(T)) {
+        .bool => .bool,
+        .int => .int(.{
+            .min = if (std.math.minInt(T) > std.math.minInt(i64)) std.math.minInt(T) else null,
+            .max = if (std.math.maxInt(T) < std.math.maxInt(i64)) std.math.maxInt(T) else null,
+        }),
+        .float => .float,
+        .optional => |info| .optional(typePtr(info.child, depth)),
+        .pointer => |info| if (info.size == .slice and info.child == u8) .string else if (info.size == .slice) .list(typePtr(info.child, depth)) else .any,
+        .array => |info| if (info.child == u8) .string else .list(typePtr(info.child, depth)),
+        .@"enum" => |info| .@"enum"(info.field_names),
+        .@"struct" => |info| if (info.is_tuple) .list(&.any) else blk: {
+            var fields: [info.field_names.len]Type.Field = undefined;
+            for (info.field_names, info.field_types, info.field_attrs, &fields) |name, F, attrs, *out| {
+                out.* = .{ .name = name, .type = typePtr(F, depth), .doc = docOf(T, name) };
+                if (attrs.defaultValue(F)) |default| if (valueOf(F, default)) |v| {
+                    out.default = staticValue(v);
+                };
+            }
+            const final = fields;
+            break :blk .@"struct"("", &final);
+        },
+        .@"union" => |info| blk: {
+            var fields: [info.field_names.len]Type.Field = undefined;
+            for (info.field_names, info.field_types, &fields) |name, F, *out| {
+                out.* = .{ .name = name, .type = if (F == void) &.void else typePtr(F, depth), .doc = docOf(T, name) };
+            }
+            const final = fields;
+            break :blk .@"union"("", &final);
+        },
+        else => .any,
+    };
+}
+
+fn hasSdnType(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"struct", .@"union", .@"enum", .@"opaque" => @hasDecl(T, "sdn_type"),
+        else => false,
+    };
+}
+
+fn docOf(comptime T: type, comptime name: []const u8) []const u8 {
+    if (!@hasDecl(T, "sdn_docs")) return "";
+    return if (@hasField(@TypeOf(T.sdn_docs), name)) @field(T.sdn_docs, name) else "";
+}
+
+/// A Zig default value as an SDN value, or null if it has none.
+fn valueOf(comptime F: type, comptime v: F) ?Value {
+    return switch (@typeInfo(F)) {
+        .bool => .{ .bool = v },
+        .int => if (v >= std.math.minInt(i64) and v <= std.math.maxInt(i64)) .{ .int = v } else null,
+        .comptime_int => .{ .int = v },
+        .float, .comptime_float => .{ .float = v },
+        .@"enum" => .{ .enum_literal = @tagName(v) },
+        .optional => |info| if (v) |inner| valueOf(info.child, inner) else .null,
+        .pointer => |info| if (info.size == .slice and info.child == u8) .{ .string = v } else if (info.size == .slice) blk: {
+            var items: [v.len]Value = undefined;
+            for (v, &items) |item, *out| out.* = valueOf(info.child, item) orelse break :blk null;
+            const final = items;
+            break :blk .{ .list = &final };
+        } else null,
+        .@"struct" => |info| if (info.is_tuple) null else blk: {
+            var fields: [info.field_names.len]Value.Field = undefined;
+            for (info.field_names, info.field_types, &fields) |name, FT, *out| {
+                out.* = .{ .name = name, .value = valueOf(FT, @field(v, name)) orelse break :blk null };
+            }
+            const final = fields;
+            break :blk .{ .object = &final };
+        },
+        else => null,
+    };
+}
+
+test "opaque values into Zig types" {
+    const test_types = @import("test_types.zig");
+    const Path = struct {
+        dir: []const u8,
+        name: []const u8,
+
+        pub const sdn_type = &test_types.Path.path_type;
+        pub fn fromOpaque(o: *const value_types.Opaque) @This() {
+            const data: *const test_types.Path.Data = @ptrCast(@alignCast(o.userdata.?));
+            return .{ .dir = data.dir, .name = data.name };
+        }
+    };
+    var host = try test_types.Path.module(testing.allocator);
+    defer host.deinit(testing.allocator);
+    const C = struct { out: ?Path = null, label: []const u8, view: Value };
+    // `.file(...)` is resolved right away, so the document can use it.
+    const parsed = try eval(C, testing.allocator,
+        \\out: .file("x/a.txt")
+        \\label: "$out.name in $out.dir"
+        \\view: out
+    , .{ .libraries = &.{.{ .name = "host", .module = &host }} });
+    defer parsed.deinit();
+    try testing.expectEqualStrings("x", parsed.value.out.?.dir);
+    try testing.expectEqualStrings("a.txt in x", parsed.value.label);
+    try testing.expect(parsed.value.view == .@"opaque");
+}
+
+test "schemas from Zig types" {
+    const Mode = enum { fast, safe };
+    const S = struct {
+        name: []const u8,
+        port: u16 = 8080,
+        mode: Mode = .safe,
+        tags: []const []const u8 = &.{},
+        owner: ?[]const u8 = null,
+        window: struct { width: u32 = 800 } = .{},
+        backend: union(enum) { none, file: []const u8 },
+
+        pub const sdn_docs = .{ .name = "The name." };
+    };
+    const t = schemaOf(S);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const text = try @import("libgen.zig").generateSchema(arena.allocator(), t, &.{});
+    try testing.expectEqualStrings(
+        \\use types
+        \\
+        \\/// The name.
+        \\name: types.string
+        \\
+        \\port: types.int{ min: 0, max: 65535 } orelse 8080
+        \\
+        \\mode: types.enum(.fast, .safe) orelse .safe
+        \\
+        \\tags: types.list(types.string) orelse []
+        \\
+        \\owner: types.optional(types.string) orelse null
+        \\
+        \\window: types.struct{
+        \\  width: types.int{ min: 0, max: 4294967295 } orelse 800,
+        \\} orelse { width: 800 }
+        \\
+        \\backend: types.union{
+        \\  none: types.void,
+        \\  file: types.string,
+        \\}
+        \\
+    , text);
+}
+
 pub fn fromValue(comptime T: type, arena: Allocator, value: Value, diagnostics: ?*Diagnostics) Error!T {
     var c: Converter = .{ .arena = arena, .work = arena, .tree = null, .diagnostics = diagnostics, .ignore_unknown_fields = false };
     return c.convert(T, value);
@@ -203,8 +382,25 @@ const Converter = struct {
         const value = raw.resolved();
         if (value == .unknown) return c.fail("the value is only known when the program runs (a library function without `is`)", .{});
         if (T == Value) return c.dupeValue(value);
-        // Other Zig types get the value view of an opaque value.
-        if (value == .@"opaque") {
+        // A Zig type for an opaque SDN type: `pub const sdn_type` and
+        // `pub fn fromOpaque(*const sdn.Opaque) T`. `.file(...)` resolves
+        // against the SDN type's inits.
+        if (comptime hasSdnType(T)) {
+            var v = value;
+            if (v == .init_call or v == .enum_literal) {
+                var ctx: value_types.Context = .{ .arena = c.arena };
+                const created = @import("schema.zig").resolveInit(&ctx, v, T.sdn_type, .fail) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.CallFailed => return c.fail("{s}", .{ctx.message orelse "the init failed"}),
+                };
+                if (created) |new| v = new.resolved();
+            }
+            if (v == .@"opaque" and v.@"opaque".type == T.sdn_type) return T.fromOpaque(v.@"opaque");
+            return c.fail("expected {s}, found {s}", .{ T.sdn_type.name, v.kindName() });
+        }
+        // Other Zig types get the value view of an opaque value (optionals
+        // first unwrap, their child may be the opaque type).
+        if (value == .@"opaque" and @typeInfo(T) != .optional) {
             var ctx: value_types.Context = .{ .arena = c.arena };
             const view = value.@"opaque".view(&ctx) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,

@@ -15,6 +15,8 @@ pub const overrides = @import("overrides.zig");
 pub const typed = @import("typed.zig");
 pub const eval = typed.eval;
 pub const fromValue = typed.fromValue;
+pub const schemaOf = typed.schemaOf;
+pub const Opaque = @import("Value.zig").Opaque;
 pub const Parsed = typed.Parsed;
 pub const Diagnostics = typed.Diagnostics;
 pub const EvalOptions = typed.Options;
@@ -23,6 +25,8 @@ pub const Value = @import("Value.zig").Value;
 pub const Unit = @import("Value.zig").Unit;
 pub const Function = @import("Value.zig").Function;
 pub const CallContext = @import("Value.zig").Context;
+/// What native functions return on failure.
+pub const CallError = @import("Value.zig").Error;
 pub const stdlib = @import("stdlib.zig");
 pub const createStdLibrary = stdlib.createStdLibrary;
 pub const schema = @import("schema.zig");
@@ -34,6 +38,8 @@ pub const analysis = @import("analysis.zig");
 pub const libgen = @import("libgen.zig");
 /// Library files written in SDN (`use lib`).
 pub const libfile = @import("libfile.zig");
+/// Runners describe their schema and libraries for the language server.
+pub const runner = @import("runner.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

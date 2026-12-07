@@ -56,6 +56,10 @@ pub const Options = struct {
     libraries: []const Module.Named = &.{},
     /// A schema set by the program. The document's schema has no effect then.
     schema: ?*const Type = null,
+    /// The type documents are read into, without checking against it
+    /// (`sdn.eval(T)` checks itself): only used to resolve `.file(...)`
+    /// in fields while evaluating.
+    expected: ?*const Type = null,
     /// Don't use the document's schema, even without `schema` (e.g. because
     /// the program checks the document with a Zig type).
     ignore_document_schema: bool = false,
@@ -145,7 +149,10 @@ pub fn analyze(arena: Allocator, source: [:0]const u8, options_in: Options) Allo
     };
     if (tree.errors.len != 0) return analysis;
 
-    const result = try Eval.evaluate(arena, tree, sema, .{ .libraries = libraries });
+    const result = try Eval.evaluate(arena, tree, sema, .{
+        .libraries = libraries,
+        .expected = analysis.schema orelse options.expected,
+    });
     analysis.result = result;
     if (result.errors.len != 0) return analysis;
 
@@ -248,8 +255,10 @@ const Config = struct {
     /// Loads what the `std.schema` and `std.library` directives name.
     fn loadAll(c: *Config, sema: *const Sema, directives: Eval.Result) Allocator.Error!void {
         var schema_directive: ?Node.Index = null;
-        for (c.tree.rootItems()) |item| {
+        // Libraries first: the schema file can use them.
+        for ([_]ConfigKind{ .library, .schema }) |pass| for (c.tree.rootItems()) |item| {
             const kind = configKind(c.tree, sema, item) orelse continue;
+            if (kind != pass) continue;
             const call = c.tree.nodes.items(.data)[item].lhs;
             // `schema` in `std.schema(...)`, `lib` in `std.library{ ... }`.
             const name_token = c.tree.lastToken(c.tree.nodes.items(.data)[call].lhs);
@@ -284,7 +293,13 @@ const Config = struct {
                     }
                 },
             }
-        }
+        };
+        // In document order, although libraries were loaded first.
+        std.sort.block(Message, c.errors.items, {}, struct {
+            fn lessThan(_: void, x: Message, y: Message) bool {
+                return x.token < y.token;
+            }
+        }.lessThan);
     }
 
     fn findConfigured(c: *const Config, name: []const u8) bool {
@@ -325,11 +340,11 @@ const Config = struct {
     fn loadSchema(c: *Config, token: Ast.TokenIndex, path: []const u8) Allocator.Error!?*const Type {
         const full, const source = try c.readFile(token, path) orelse return null;
         const builtins = (try c.builtinLibraries()).?;
-        var libraries: std.ArrayList(Module.Named) = .empty;
-        if (c.findStd()) |std_lib| try libraries.append(c.arena, std_lib);
-        try libraries.append(c.arena, .{ .name = "types", .module = builtins.types });
+        // The program's and the configured libraries (types of a runner's
+        // library: `src: pkg.Path`), and `types`.
+        const libraries = try merge(c.arena, try merge(c.arena, c.options.libraries, c.libraries.items), &.{.{ .name = "types", .module = builtins.types }});
         var message: []const u8 = "";
-        return schema.load(c.arena, source, full, libraries.items, &message) catch |err| switch (err) {
+        return schema.load(c.arena, source, full, libraries, &message) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidSchema => {
                 try c.fail(token, "{s}", .{message});
