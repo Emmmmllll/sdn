@@ -2031,7 +2031,7 @@ test "fields of builtin functions" {
     try testing.expect(std.mem.indexOf(u8, hover_text, "The result type.") != null);
     // Functions taking one object complete with `{`, others with `(`.
     const members = try labels(a, try doc.completions(a, std.mem.indexOf(u8, source, "lib.").? + 4));
-    try testing.expectEqualStrings("function{$0} unit{$0} module{$0} opaque{$0} self ", members);
+    try testing.expectEqualStrings("function{$0} unit{$0} module{$0} opaque{$0} self opaque_constant ", members);
 
     // Refining a type: its options.
     const refine_source = "use types\nport: types.int{  }\n";

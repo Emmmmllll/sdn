@@ -53,9 +53,11 @@ pub fn createLibLibrary(gpa: Allocator) Allocator.Error!Module {
     try lib.put(gpa, "opaque", .{ .function = &opaque_fn },
         \\`opaque{ inits{ ... }, methods{ ... }, value: T }` declares an opaque type that the
         \\program implements in Zig. Inits return the type, methods get the value first;
-        \\`lib.self` stands for the type inside its own declaration.
+        \\`lib.self` stands for the type inside its own declaration, `name: lib.opaque_constant`
+        \\in `inits{ ... }` declares a constant of the type.
     );
     try lib.put(gpa, "self", .{ .type = &self_type }, "The opaque type being declared, inside `lib.opaque{ ... }`.");
+    try lib.put(gpa, "opaque_constant", .{ .type = &opaque_constant_type }, "In `lib.opaque{ inits{ name: lib.opaque_constant } }`: a constant of the type, made by the program (`.name`).");
     return lib;
 }
 
@@ -67,6 +69,9 @@ const opaque_fn: Function = .{
 
 /// `lib.self`: replaced by the declared type in `lib.opaque{ ... }`.
 pub const self_type: Type = .{ .kind = .any, .name = "Self" };
+
+/// `lib.opaque_constant`: an init that is a constant of the declared type.
+pub const opaque_constant_type: Type = .{ .kind = .any, .name = "OpaqueConstant" };
 
 const function_fn: Function = .{
     .call = makeFunction,
@@ -240,6 +245,12 @@ fn makeOpaque(ctx: *Context, args: []const Value) Error!Value {
     const t = try ctx.arena.create(Type);
     const inits = try ctx.arena.alloc(Type.Member, arg.inits.len);
     for (arg.inits, inits) |f, *out| {
+        // `name: lib.opaque_constant`: a constant of the type, made by the program.
+        const v = f.value.resolved();
+        if (v == .type and v.type == &opaque_constant_type) {
+            out.* = .{ .name = f.name, .value = .{ .unknown = t } };
+            continue;
+        }
         const declared = try declaredOf(ctx, f, "init");
         out.* = .{ .name = f.name, .doc = f.value.function.doc, .value = try declareFunction(ctx, declared.params, t, f.value.function.doc, t) };
     }
@@ -259,7 +270,10 @@ fn makeOpaque(ctx: *Context, args: []const Value) Error!Value {
 /// The declaration of an init or method: a `lib.function` without `is`.
 fn declaredOf(ctx: *Context, f: Value.Field, what: []const u8) Error!*const Declared {
     const v = f.value.resolved();
-    if (v != .function or v.function.call != callDeclared) return ctx.fail("{s} '{s}' must be a lib.function{{ ... }}, found {s}", .{ what, f.name, v.kindName() });
+    if (v != .function or v.function.call != callDeclared) {
+        const or_self = if (std.mem.eql(u8, what, "init")) " (or lib.opaque_constant)" else "";
+        return ctx.fail("{s} '{s}' must be a lib.function{{ ... }}{s}, found {s}", .{ what, f.name, or_self, v.kindName() });
+    }
     const declared: *const Declared = @ptrCast(@alignCast(v.function.userdata.?));
     if (declared.is != null) return ctx.fail("{s} '{s}': opaque types are implemented by the program, remove `is`", .{ what, f.name });
     return declared;

@@ -250,7 +250,8 @@ fn describeRunner(server: *Server, arena: Allocator, r: *Runner) !void {
     var new_arena: std.heap.ArenaAllocator = .init(server.gpa);
     var message: []const u8 = "";
     const loaded = sdn.runner.load(new_arena.allocator(), server.io, r.dir, server.libraries, &message) catch |err| {
-        new_arena.deinit();
+        // `message` lives in `new_arena`: format it before freeing.
+        defer new_arena.deinit();
         return server.showMessage(arena, .Error, try std.fmt.allocPrint(arena, "sdn: cannot load the description of '{s}': {s}", .{ r.config.command[0], if (message.len != 0) message else @errorName(err) }));
     };
     var old_arena = r.arena;

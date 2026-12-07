@@ -334,6 +334,9 @@ const Generator = struct {
                         try g.typeExpr(r, depth + 2);
                     };
                     try out.writeAll(" }");
+                } else if (group[0] == 'i') {
+                    // A constant of the type, e.g. `.default`.
+                    try out.writeAll("lib.opaque_constant");
                 } else {
                     try out.writeAll("null // a constant: ");
                     try g.value(m.value, depth + 2);
@@ -650,4 +653,39 @@ test "generated std is a valid library file" {
     var tree = try Ast.parse(a, source);
     var report: render.Report = .{};
     try testing.expectEqualStrings(result.text, try render.format(a, &tree, &report));
+}
+
+test "constant inits round trip as lib.opaque_constant" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var types_lib = try schema.createTypesLibrary(testing.allocator);
+    defer types_lib.deinit(testing.allocator);
+    var lib_lib = try libfile.createLibLibrary(testing.allocator);
+    defer lib_lib.deinit(testing.allocator);
+    const builtins: []const Module.Named = &.{ .{ .name = "types", .module = &types_lib }, .{ .name = "lib", .module = &lib_lib } };
+
+    const Step = struct {
+        const t: Type = .@"opaque"("Step", "", &.{.{ .name = "default", .value = .{ .@"opaque" = &.{ .type = &t } } }}, .{});
+    };
+    var host: Module = .{};
+    defer host.deinit(testing.allocator);
+    try host.put(testing.allocator, "Step", .{ .type = &Step.t }, "");
+    const result = try generate(a, "host", &host);
+    try testing.expect(std.mem.indexOf(u8, result.text,
+        \\Step: lib.opaque{
+        \\  inits{
+        \\    default: lib.opaque_constant,
+        \\  },
+        \\}
+    ) != null);
+
+    var message: []const u8 = "";
+    const loaded = libfile.load(a, try a.dupeSentinel(u8, result.text, 0), "host.sdn", builtins, &message) catch |err| {
+        std.debug.print("{s}\n{s}\n", .{ message, result.text });
+        return err;
+    };
+    const step_type = loaded.get("Step").?.value.type;
+    const default = step_type.findInit("default").?.value;
+    try testing.expect(default == .unknown and default.unknown == step_type);
 }

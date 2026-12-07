@@ -102,6 +102,9 @@ library, CLI (`sdn`), formatter and (later) language server in Zig 0.17.
   value: types.struct{ ... } }`. Inits return the type, methods get the
   value first (implicitly), `lib.self` is the type inside its declaration.
   `is` is an error there. The field name becomes the type's name.
+  A constant init (a Zig `Member` whose value isn't a function, e.g.
+  `.default`) is written `default: lib.opaque_constant` and loads as a value of the
+  type only known later.
 - Zig types map to opaque SDN types with `pub const sdn_type = &t` and
   `pub fn fromOpaque(*const sdn.Opaque) T` (`sdn.eval`); `.file(...)`
   resolves against `sdn_type`'s inits.
