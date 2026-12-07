@@ -248,6 +248,7 @@ const Generator = struct {
                 try out.writeAll(" }");
             },
             .type => |t| try g.typeExpr(t, depth),
+            .field_type => |f| try g.fieldType(f, depth),
             .library => try out.writeAll("null // a library"),
             .decl_call => |call| {
                 try out.print(".{s}(", .{call.name});
@@ -262,6 +263,15 @@ const Generator = struct {
     }
 
     /// A `types` expression for `t`.
+    /// `T` or `T orelse default`.
+    fn fieldType(g: *Generator, f: *const Type.Field, depth: usize) Error!void {
+        try g.typeExpr(f.type, depth);
+        if (f.default) |default| {
+            try g.w().writeAll(" orelse ");
+            try g.value(default.*, depth);
+        }
+    }
+
     fn typeExpr(g: *Generator, t: *const Type, depth: usize) Error!void {
         const out = g.w();
         // Named types of the `types` library.
@@ -343,7 +353,7 @@ const Generator = struct {
                     try g.indent(depth + 1);
                     try convert.writeSdnName(out, f.name);
                     try out.writeAll(": ");
-                    try g.typeExpr(f.type, depth + 1);
+                    try g.fieldType(&f, depth + 1);
                     try out.writeAll(",");
                 }
                 if (fields.len != 0) {
@@ -358,12 +368,6 @@ const Generator = struct {
                 for (d.options, 0..) |option, i| try out.print("{s}.{s}(...)", .{ if (i == 0) "" else " or ", option.name });
             },
         }
-        // TODO: defaults via fields instead of types
-        // if (t.default) |default| {
-        //     try out.writeAll("{ default: ");
-        //     try g.value(default, depth);
-        //     try out.writeAll(" }");
-        // }
     }
 };
 
@@ -378,7 +382,7 @@ test "generated std is a valid library file" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var std_lib = try stdlib.createStdLibrary(testing.allocator, .{});
+    var std_lib = try stdlib.createStdLibrary(testing.allocator);
     defer std_lib.deinit(testing.allocator);
     const result = try generate(a, "std", &std_lib);
 

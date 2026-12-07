@@ -174,7 +174,7 @@ fn comparable(ctx: *Context, value: Value, first: Value) Error!f64 {
 
 test "std library functions" {
     const gpa = std.testing.allocator;
-    var lib = try createStdLibrary(gpa, .{});
+    var lib = try createStdLibrary(gpa);
     defer lib.deinit(gpa);
 
     var arena: std.heap.ArenaAllocator = .init(gpa);

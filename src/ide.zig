@@ -690,12 +690,11 @@ pub const Document = struct {
         // What the schema expects here.
         if (doc.tag(decl) == .field) if (try doc.schemaField(arena, decl)) |f| {
             out.print("\n\nSchema: {s}", .{schema.describe(f.type)}) catch return error.OutOfMemory;
-            // TODO: defaults via fields instead of types
-            // if (f.type.default) |default| {
-            //     out.writeAll(", default `") catch return error.OutOfMemory;
-            //     writePreview(out, default, 0) catch return error.OutOfMemory;
-            //     out.writeAll("`") catch return error.OutOfMemory;
-            // }
+            if (f.default) |default| {
+                out.writeAll(", default `") catch return error.OutOfMemory;
+                writePreview(out, default.*, 0) catch return error.OutOfMemory;
+                out.writeAll("`") catch return error.OutOfMemory;
+            }
             // The schema's doc, unless the field documents itself.
             if (!has_docs and f.doc.len != 0) out.print("\n\n{s}", .{f.doc}) catch return error.OutOfMemory;
         };
@@ -1507,6 +1506,10 @@ pub fn writePreview(w: *std.Io.Writer, value: Value, depth: usize) std.Io.Writer
         .unit => |u| if (u.name.len != 0) try w.print("unit {s} ({s})", .{ u.name, u.dimension }) else try w.print("unit ({s})", .{u.dimension}),
         .decl_call => |call| try w.print(".{s}(…)", .{call.name}),
         .type => |t| try w.print("type: {s}", .{schema.describe(t)}),
+        .field_type => |f| {
+            try w.print("type: {s}, default ", .{schema.describe(f.type)});
+            try writePreview(w, f.default.?.*, depth + 1);
+        },
         .unknown => |t| try w.print("{s} (known when the program runs)", .{schema.describe(t)}),
     }
 }
@@ -1523,7 +1526,7 @@ const TestDoc = struct {
     arena: std.heap.ArenaAllocator,
 
     fn init(t: *TestDoc, source: []const u8) !void {
-        t.lib = try stdlib.createStdLibrary(testing.allocator, .{});
+        t.lib = try stdlib.createStdLibrary(testing.allocator);
         t.arena = .init(testing.allocator);
         const libs = try t.arena.allocator().dupe(Library.Named, &.{.{ .name = "std", .library = &t.lib }});
         t.doc = try Document.init(testing.allocator, source, .{ .libraries = libs });
@@ -1677,7 +1680,7 @@ test "completion" {
 
 test "schema problems are diagnostics" {
     var t: TestDoc = undefined;
-    t.lib = try stdlib.createStdLibrary(testing.allocator, .{});
+    t.lib = try stdlib.createStdLibrary(testing.allocator);
     defer t.lib.deinit(testing.allocator);
     var types_lib = try schema.createTypesLibrary(testing.allocator);
     defer types_lib.deinit(testing.allocator);
@@ -1699,7 +1702,7 @@ test "schema problems are diagnostics" {
 
 test "schema completion and hover" {
     var t: TestDoc = undefined;
-    t.lib = try stdlib.createStdLibrary(testing.allocator, .{});
+    t.lib = try stdlib.createStdLibrary(testing.allocator);
     defer t.lib.deinit(testing.allocator);
     var types_lib = try schema.createTypesLibrary(testing.allocator);
     defer types_lib.deinit(testing.allocator);
@@ -1712,7 +1715,7 @@ test "schema completion and hover" {
         \\use types
         \\/// The display name.
         \\name: types.string
-        \\port: types.int{ default: 80 }
+        \\port: types.int orelse 80
         \\mode: types.enum(.fast, .safe)
         \\debug: types.bool
         \\owner: types.optional(types.string)
@@ -1763,7 +1766,7 @@ test "schema completion and hover" {
 }
 
 test "fields of builtin functions" {
-    var std_lib = try stdlib.createStdLibrary(testing.allocator, .{});
+    var std_lib = try stdlib.createStdLibrary(testing.allocator);
     defer std_lib.deinit(testing.allocator);
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -1797,7 +1800,7 @@ test "fields of builtin functions" {
     const refine_source = "use types\nport: types.int{  }\n";
     const refine_doc = try Document.init(testing.allocator, refine_source, options);
     defer refine_doc.deinit();
-    try testing.expectEqualStrings("default:  doc:  min:  max:  ", try labels(a, try refine_doc.completions(a, std.mem.indexOf(u8, refine_source, "int{ ").? + 5)));
+    try testing.expectEqualStrings("doc:  min:  max:  ", try labels(a, try refine_doc.completions(a, std.mem.indexOf(u8, refine_source, "int{ ").? + 5)));
 
     // Values of a known type: `run: ` expects an Execution.
     const run_source = "use lib\nf: lib.function{ run: }\n";
@@ -1824,7 +1827,7 @@ test "fields of builtin functions" {
 }
 
 test "types of lambda parameters" {
-    var std_lib = try stdlib.createStdLibrary(testing.allocator, .{});
+    var std_lib = try stdlib.createStdLibrary(testing.allocator);
     defer std_lib.deinit(testing.allocator);
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -1874,7 +1877,7 @@ test "types of lambda parameters" {
 }
 
 test "definitions in library files" {
-    var std_lib = try stdlib.createStdLibrary(testing.allocator, .{});
+    var std_lib = try stdlib.createStdLibrary(testing.allocator);
     defer std_lib.deinit(testing.allocator);
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -1901,7 +1904,7 @@ test "definitions in library files" {
 }
 
 test "paths to names anywhere" {
-    var std_lib = try stdlib.createStdLibrary(testing.allocator, .{});
+    var std_lib = try stdlib.createStdLibrary(testing.allocator);
     defer std_lib.deinit(testing.allocator);
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -1967,20 +1970,18 @@ test "paths to names anywhere" {
 }
 
 test "hover on decl and enum literals" {
-    var std_lib = try stdlib.createStdLibrary(testing.allocator, .{});
+    var std_lib = try stdlib.createStdLibrary(testing.allocator);
     defer std_lib.deinit(testing.allocator);
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const options: Options = .{ .libraries = &.{.{ .name = "std", .library = &std_lib }}, .builtins_by_use = true };
 
-    const source = "use lib, use types\nf: lib.function{ params: [types.string], run: .shell(\"echo\", .arg(0)) }\nm: types.enum(.a, .b)\n";
+    const source = "use lib, use types\nf: lib.function{ run: .shell(\"echo\", \"hi\") }\nm: types.enum(.a, .b)\n";
     const doc = try Document.init(testing.allocator, source, options);
     defer doc.deinit();
     const shell = (try doc.hover(a, std.mem.indexOf(u8, source, "shell").?)).?;
-    try testing.expect(std.mem.startsWith(u8, shell, "```sdn\n.shell(ShellPart, ...)\n```"));
-    const arg = (try doc.hover(a, std.mem.indexOf(u8, source, "arg").?)).?;
-    try testing.expect(std.mem.indexOf(u8, arg, "The n-th argument") != null);
+    try testing.expect(std.mem.startsWith(u8, shell, "```sdn\n.shell(any value, ...)\n```"));
 
     const config_source = "use std.config{ schema: .file(\"s.sdn\") }\n";
     const config = try Document.init(testing.allocator, config_source, options);
@@ -1992,7 +1993,7 @@ test "hover on decl and enum literals" {
 test "documents being typed" {
     // Every prefix of the showcase is a document someone could be typing.
     const source = @embedFile("test.sdn");
-    var lib = try stdlib.createStdLibrary(testing.allocator, .{});
+    var lib = try stdlib.createStdLibrary(testing.allocator);
     defer lib.deinit(testing.allocator);
     const libs: []const Library.Named = &.{.{ .name = "std", .library = &lib }};
     var len: usize = 0;

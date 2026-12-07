@@ -376,11 +376,11 @@ test "a document configures its schema and libraries" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var std_lib = try stdlib.createStdLibrary(testing.allocator, .{});
+    var std_lib = try stdlib.createStdLibrary(testing.allocator);
     defer std_lib.deinit(testing.allocator);
 
     const memory: MemoryFiles = .{ .entries = &.{
-        .{ "dir/app.schema.sdn", "use types\nname: types.string\nport: types.int{ default: 80 }" },
+        .{ "dir/app.schema.sdn", "use types\nname: types.string\nport: types.int orelse 80" },
         .{ "dir/tools.sdn", "use lib, use types\ngreet: lib.function{ params: [types.string], returns: types.string }\nanswer: 42" },
     } };
     const source =
@@ -423,7 +423,7 @@ test "a document configures its schema and libraries" {
 test "schema and library files are recognized by what they use" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var std_lib = try stdlib.createStdLibrary(testing.allocator, .{});
+    var std_lib = try stdlib.createStdLibrary(testing.allocator);
     defer std_lib.deinit(testing.allocator);
     const options: Options = .{ .libraries = &.{.{ .name = "std", .library = &std_lib }}, .builtins_by_use = true };
     const library_file = try analyze(arena.allocator(), "use lib\nuse types\nf: lib.function{ returns: types.int }", options);
@@ -435,7 +435,7 @@ test "schema and library files are recognized by what they use" {
 test "configured libraries win over recognized builtins" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var std_lib = try stdlib.createStdLibrary(testing.allocator, .{});
+    var std_lib = try stdlib.createStdLibrary(testing.allocator);
     defer std_lib.deinit(testing.allocator);
     const memory: MemoryFiles = .{ .entries = &.{.{ "./mine.sdn", "use lib\nanswer: 42" }} };
     // `use lib` means the configured library here, not the builtin one.
@@ -451,7 +451,7 @@ test "configured libraries win over recognized builtins" {
 test "documents don't see types and lib" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var std_lib = try stdlib.createStdLibrary(testing.allocator, .{});
+    var std_lib = try stdlib.createStdLibrary(testing.allocator);
     defer std_lib.deinit(testing.allocator);
     const result = try analyze(arena.allocator(), "use types\nuse lib", .{ .libraries = &.{.{ .name = "std", .library = &std_lib }} });
     try testing.expectEqual(@as(usize, 2), result.sema.errors.len);
@@ -460,7 +460,7 @@ test "documents don't see types and lib" {
 test "errors in configured files" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var std_lib = try stdlib.createStdLibrary(testing.allocator, .{});
+    var std_lib = try stdlib.createStdLibrary(testing.allocator);
     defer std_lib.deinit(testing.allocator);
     const memory: MemoryFiles = .{
         .entries = &.{
@@ -480,7 +480,7 @@ test "errors in configured files" {
 test "the showcase file with its config, library and schema" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var std_lib = try stdlib.createStdLibrary(testing.allocator, .{});
+    var std_lib = try stdlib.createStdLibrary(testing.allocator);
     defer std_lib.deinit(testing.allocator);
     const memory: MemoryFiles = .{ .entries = &.{
         .{ "./test_schema.sdn", @embedFile("test_schema.sdn") },
@@ -515,6 +515,6 @@ test "the showcase file with its config, library and schema" {
     try testing.expectEqualStrings("ambient", field(app, "theme").string);
     try testing.expectEqualStrings("showcase is released under the \"MIT License\"\nCopyright (c) 2026, costs $0", field(app, "license").string);
     try testing.expectEqual(@as(usize, 4), field(root, "matrix").list.len);
-    // `lib.screen` runs a lambda from the library file.
-    try testing.expectEqualStrings("Hi, Test", field(root, "screen").string);
+    // `lib.greet` runs a lambda from the library file.
+    try testing.expectEqualStrings("Hi, Test", field(root, "greeting").string);
 }

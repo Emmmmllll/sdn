@@ -155,7 +155,7 @@ test "set values and commands" {
     var libs: Libraries = .{};
     defer libs.deinit(gpa);
     const std_lib = try libs.add(gpa, "std", "");
-    _ = try std_lib.addLibrary(gpa, "os", "");
+    _ = try std_lib.addNamespace(gpa, "os", "");
 
     try libs.setValue(gpa, "std.os.theme", try parseValue(arena.allocator(), "\"dark\""));
     try libs.setValue(gpa, "host.build.number", try parseValue(arena.allocator(), "40 + 2"));

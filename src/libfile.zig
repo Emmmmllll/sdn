@@ -5,7 +5,9 @@
 //!     use types
 //!
 //!     /// Greets someone.
-//!     greet: lib.function{ params: [types.string], returns: types.string, run: .shell("echo", "Hello,", .arg(0)) }
+//!     greet: lib.function{ params: [types.string], returns: types.string, run: [name] => "Hello, $name" }
+//!     /// The installed version.
+//!     version: lib.function{ returns: types.string, run: .shell("git", "describe") }
 //!     /// Only implemented by the program that uses this library.
 //!     hash: lib.function{ params: [types.string], returns: types.string }
 //!     pi: 3.14159
@@ -17,10 +19,10 @@
 //! Objects become namespaces (nested libraries), other values constants.
 //! A function's doc is its `doc` option or else the field's `///` comment.
 //!
-//! `run` is how a declared function is executed: a function value (e.g. from
-//! another library like `lua.execution{ ... }`) or `.shell(parts...)`, where
-//! `.arg(n)` stands for the n-th argument. Without `run`, calls give a value
-//! of the `returns` type that is only known when the program runs.
+//! `run` is how a declared function is executed: a function value (a lambda,
+//! or e.g. from another library like `lua.execution{ ... }`) or
+//! `.shell(parts...)` with fixed strings and numbers. Without `run`, calls
+//! give a value of the `returns` type that is only known when the program runs.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -50,7 +52,7 @@ pub const Lib = struct {
         errdefer lib.deinit(gpa);
         try lib.addFunction(gpa, "function", .{ .call = makeFunction, .userdata = @constCast(self), .params = &.{&function_options}, .returns = &.any },
             \\`function{ params: [T, ...], returns: T, doc: "...", run: ... }` declares a function.
-            \\`run` is a function or `.shell("cmd", .arg(0), ...)`; without it, results are only known when the program runs.
+            \\`run` is a function like `[x] => ...` or `.shell("cmd", ...)`; without it, results are only known when the program runs.
         );
         try lib.put(gpa, "unit", .{ .function = &unit_fn }, "`unit{ dimension: \"length\", factor: 0.001 }` declares a unit; `factor` is in base units.");
         try lib.put(gpa, "namespace", .{ .function = &namespace_fn }, "`namespace{ value: v, members{ ... } }`: a namespace that is also a value.");
@@ -82,7 +84,7 @@ const function_options: Type = .{ .kind = .{ .@"struct" = &.{
     .{ .name = "params", .type = &optional_list, .doc = "The parameter types, e.g. `[types.string, types.int]`. Default: none." },
     .{ .name = "returns", .type = &optional_type, .doc = "The result type. Default: any value. `types.nothing` makes it a function that can only be called in a `use` directive." },
     .{ .name = "doc", .type = &optional_string, .doc = "The documentation. Default: the field's `///` comments." },
-    .{ .name = "run", .type = &optional_execution, .doc = "How the function runs: a function value or `.shell(\"cmd\", .arg(0), ...)`. Without it, results are only known when the program runs." },
+    .{ .name = "run", .type = &optional_execution, .doc = "How the function runs: a function value like `[x] => ...` or `.shell(\"cmd\", ...)`. Without it, results are only known when the program runs." },
 } } };
 const unit_options: Type = .{ .kind = .{ .@"struct" = &.{
     .{ .name = "dimension", .type = &.string, .doc = "What the unit measures, e.g. `\"length\"`. Units of the same dimension convert into each other." },
@@ -199,7 +201,7 @@ fn callDeclared(ctx: *Context, args: []const Value) Error!Value {
     const result = switch (declared.run) {
         .none => return .{ .unknown = declared.returns },
         .function => |function| try ctx.callFunction(function, checked),
-        .shell => |parts| try runShell(ctx, declared, parts, checked),
+        .shell => |parts| try runShell(ctx, declared, parts),
     };
     if (declared.returns.kind == .nothing) return .null;
     return checkValue(ctx, result, declared.returns, "result", 0);
@@ -216,16 +218,10 @@ fn checkValue(ctx: *Context, value: Value, t: *const Type, what: []const u8, ind
     return ctx.fail("{s}: {s}{s}{s}", .{ what, path.written(), sep, issues.items[0].message });
 }
 
-fn runShell(ctx: *Context, declared: *const Declared, parts: []const Value, args: []const Value) Error!Value {
+fn runShell(ctx: *Context, declared: *const Declared, parts: []const Value) Error!Value {
     const io = declared.io orelse return ctx.fail("'.shell' needs a program that can run commands", .{});
     var argv: std.ArrayList([]const u8) = .empty;
-    for (parts) |part| {
-        const v = switch (part) {
-            .decl_call => |arg| args[@intCast(arg.args[0].int)],
-            else => part,
-        };
-        try argv.append(ctx.arena, try argText(ctx, v));
-    }
+    for (parts) |part| try argv.append(ctx.arena, try argText(ctx, part));
     const result = std.process.run(ctx.arena, io, .{ .argv = argv.items }) catch |err|
         return ctx.fail("cannot run '{s}': {t}", .{ argv.items[0], err });
     if (!result.term.success()) {
@@ -405,7 +401,7 @@ const TestEnv = struct {
 
     fn init(env: *TestEnv) !void {
         env.arena = .init(testing.allocator);
-        env.std_lib = try stdlib.createStdLibrary(testing.allocator, .{});
+        env.std_lib = try stdlib.createStdLibrary(testing.allocator);
         env.types_lib = try schema.createTypesLibrary(testing.allocator);
         env.lib_state = .{ .io = testing.io };
         env.lib_lib = try env.lib_state.library(testing.allocator);
@@ -456,8 +452,10 @@ const tools_source =
     \\use types
     \\
     \\/// Greets someone.
-    \\greet: lib.function{ params: [types.string], returns: types.string, run: .shell("echo", "Hello,", .arg(0)) }
-    \\add: lib.function{ params: [types.int, types.int], returns: types.int, run: .shell("expr", .arg(0), "+", .arg(1)) }
+    \\greet: lib.function{ params: [types.string], returns: types.string, run: [name] => "Hello, $name" }
+    \\add: lib.function{ params: [types.int, types.int], returns: types.int, run: [a, b] => a + b }
+    \\/// Runs a command; its output is read as the result type.
+    \\answer: lib.function{ returns: types.int, run: .shell("expr", 40, "+", 2) }
     \\/// Only the program implements this.
     \\hash: lib.function{ params: [types.string], returns: types.string }
     \\pi: 3.14159
@@ -489,6 +487,7 @@ test "load a library file" {
         \\d: "hash: $c"
         \\e: 1cm > 28pt
         \\f: "$tools.os/$tools.os.theme"
+        \\g: tools.answer()
     );
     for (result.errors) |err| std.debug.print("{s}\n", .{err.message});
     try testing.expectEqual(@as(usize, 0), result.errors.len);
@@ -500,6 +499,7 @@ test "load a library file" {
     try testing.expect(fields[3].value == .unknown);
     try testing.expect(fields[4].value.bool);
     try testing.expectEqualStrings("linux/dark", fields[5].value.string);
+    try testing.expectEqual(@as(i64, 42), fields[6].value.int);
 }
 
 test "arguments are checked" {
@@ -575,8 +575,8 @@ test "errors in library files" {
     const a = env.arena.allocator();
     const libs = try env.libraries(&.{});
     var message: []const u8 = "";
-    try testing.expectError(error.InvalidLibrary, load(a, "use lib, use types, f: lib.function{ params: [types.int], run: .shell(\"x\", .arg(1)) }", "t.sdn", libs, &message));
-    try testing.expectEqualStrings("t.sdn:1:24: .arg(1) is out of range, the function has 1 parameter(s)", message);
+    try testing.expectError(error.InvalidLibrary, load(a, "use lib, use types, f: lib.function{ params: [types.int], run: .shell(\"x\", .arg(0)) }", "t.sdn", libs, &message));
+    try testing.expectEqualStrings("t.sdn:1:24: shell parts must be strings or numbers, found a decl literal call", message);
     try testing.expectError(error.InvalidLibrary, load(a, "use lib, f: lib.function{ run: 1 }", "t.sdn", libs, &message));
     try testing.expectEqualStrings("t.sdn:1:13: 'run' must be a function or '.shell(...)', found an integer", message);
 }

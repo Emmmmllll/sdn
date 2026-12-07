@@ -26,6 +26,9 @@ pub const Value = union(enum) {
     decl_call: *const DeclCall,
     /// A type from the `types` library, used by schemas.
     type: *const Type,
+    /// `T orelse default` in a schema: the type of a struct field and the
+    /// value used when the field is missing. `name` is empty.
+    field_type: *const Type.Field,
     /// A value of this type that is only known when the program runs, e.g.
     /// the result of a library function declared without `run`.
     unknown: *const Type,
@@ -77,6 +80,7 @@ pub const Value = union(enum) {
             .unit => "a unit",
             .decl_call => "a decl literal call",
             .type => "a type",
+            .field_type => "a type with a default",
             .unknown => "a value only known at run time",
         };
     }
@@ -272,12 +276,16 @@ pub const Context = struct {
             .int => @compileError("Only i64 integers are supported"),
             .float => @compileError("Only f64 floats are  supported"),
             .bool => ctx.expectBool(val),
-            .optional => |info| switch (val.resolved()) {
-                .null => null,
-                else => if (@typeInfo(info.child) != .optional)
-                    try expectValue(ctx, info.child, val)
+            // `??T` tells a missing field (the default, outer null) from
+            // an explicit `null` (inner null): `min: ??i64 = null`.
+            .optional => |info| if (@typeInfo(info.child) == .optional)
+                if (@typeInfo(@typeInfo(info.child).optional.child) == .optional)
+                    @compileError("Triple optionals (???) are not allowed")
                 else
-                    @compileError("Double optionals (??) are not allowed"),
+                    try expectValue(ctx, info.child, val)
+            else switch (val.resolved()) {
+                .null => null,
+                else => try expectValue(ctx, info.child, val),
             },
             .pointer => |info| switch (info.size) {
                 .one => @compileError("Pointer Not supported"),
@@ -319,13 +327,13 @@ pub const Context = struct {
         for (fields) |field| {
             inline for (info.field_names, info.field_types, 0..) |name, FT, i| {
                 if (std.mem.eql(u8, field.name, name)) {
-                    if (visited[i]) return ctx.fail("field {s} is assigned more than once", .{field.name});
+                    if (visited[i]) return ctx.fail("field '{s}' is set more than once", .{field.name});
                     @field(res, name) = try ctx.expectValue(FT, field.value);
                     visited[i] = true;
                     break;
                 }
             } else {
-                return ctx.fail("unexpected field {s}", .{field.name});
+                return ctx.fail("unknown field '{s}', expected {s}", .{ field.name, comptime fieldList(info.field_names) });
             }
         }
 
@@ -337,10 +345,19 @@ pub const Context = struct {
         ) |name, attr, FT, v| {
             if (!v) {
                 @field(res, name) = attr.defaultValue(FT) orelse
-                    return ctx.fail("missing field {s}", .{name});
+                    return ctx.fail("missing field '{s}'", .{name});
             }
         }
         return res;
+    }
+
+    /// "a, b or c"
+    fn fieldList(comptime names: []const []const u8) []const u8 {
+        comptime var text: []const u8 = "";
+        inline for (names, 0..) |name, i| {
+            text = text ++ (if (i == 0) "" else if (i == names.len - 1) " or " else ", ") ++ "'" ++ name ++ "'";
+        }
+        return if (names.len == 0) "no fields" else text;
     }
 
     pub fn expectTuple(ctx: *Context, T: type, values: []const Value) Error!T {

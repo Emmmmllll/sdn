@@ -30,7 +30,6 @@ pub const Options = struct {
     /// Provide the default `std` library. A library named "std" in
     /// `libraries` takes precedence.
     add_std: bool = true,
-    std_config: stdlib.Config = .{},
     libraries: []const Library.Named = &.{},
     /// Fields that `T` doesn't have are ignored instead of an error.
     ignore_unknown_fields: bool = false,
@@ -121,7 +120,7 @@ pub fn eval(comptime T: type, gpa: Allocator, source: [:0]const u8, options: Opt
     try libraries.appendSlice(a, options.libraries);
     if (options.add_std) {
         const std_lib = try a.create(Library);
-        std_lib.* = try stdlib.createStdLibrary(a, options.std_config);
+        std_lib.* = try stdlib.createStdLibrary(a);
         try libraries.append(a, .{ .name = "std", .library = std_lib });
     }
 

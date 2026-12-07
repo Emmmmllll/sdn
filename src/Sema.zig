@@ -475,7 +475,7 @@ const TestResult = struct {
 /// must stay in place because `sema` points to `result.tree`.
 fn testAnalyze(result: *TestResult, source: [:0]const u8) !void {
     const gpa = testing.allocator;
-    result.lib = try stdlib.createStdLibrary(gpa, .{});
+    result.lib = try stdlib.createStdLibrary(gpa);
     errdefer result.lib.deinit(gpa);
     result.tree = try Ast.parse(gpa, source);
     errdefer result.tree.deinit(gpa);
@@ -600,7 +600,7 @@ test "list documents" {
 test "every prefix of the showcase file analyzes without crashing" {
     // Incomplete documents leave nodes from failed parse attempts behind.
     const gpa = testing.allocator;
-    var lib = try stdlib.createStdLibrary(gpa, .{});
+    var lib = try stdlib.createStdLibrary(gpa);
     defer lib.deinit(gpa);
     const source = @embedFile("test.sdn");
     for (0..source.len + 1) |len| {

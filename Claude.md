@@ -129,7 +129,7 @@ src/
   Sema.zig        name resolution: scopes, `use`, paths, units -> targets + errors
   Value.zig       runtime values, units, native function interface
   Library.zig     editable namespaces of functions/constants/units/libraries
-  stdlib.zig      default `std` (math, units, os); `createStdLibrary(gpa, config)
+  stdlib.zig      default `std` (math, units, config); `createStdLibrary(gpa)`
   Eval.zig        lazy evaluation into a `Value` tree, cycle detection
   convert.zig     Value -> JSON/ZON/SDN text, JSON/ZON -> Value
   overrides.zig   named library set, `--set`/`--cmd` style members
@@ -159,8 +159,19 @@ src/
 - Main use: Zig programs read SDN as a config language. The CLI is for
   `fmt`, `check` and the LSP.
 - Hosts register their own libraries and can edit `std` before evaluation:
-  `var lib = try sdn.createStdLibrary(gpa, .{ .environ = env })`, then
-  `lib.put/addFunction/addLibrary/remove`.
+  `var lib = try sdn.createStdLibrary(gpa)`, then
+  `lib.put/addFunction/addNamespace/remove`.
+- The language and `std` are OS-independent: no `std.os`. Hosts add OS
+  functionality (environment, platform, ...) as their own libraries.
+- Native functions read their arguments with `Context.expect*`:
+  `expectArgs(struct { Value, Value }, args)`, `expectSingleArg(T, args)`,
+  `expectStruct(T, fields)` (Zig defaults for missing fields; unknown
+  fields are errors naming the expected ones). `??T` tells a missing field
+  (outer null) from an explicit `null` (inner null).
+- Types: `Type.any`, `.string`, ... are constants, `Type.int(.{})`,
+  `.list(&t)`, `.optional(&t)`, `.@"struct"(name, fields)` build types.
+  `&.int(.{})` is only valid in a global (comptime) const; inside a function
+  it would point to a stack temporary.
 - Entry point: `const parsed = try sdn.eval(Config, gpa, source, .{ .libraries = ..., .add_std = true, .diagnostics = &diag })`,
   `defer parsed.deinit()`. Converts into structs (defaults, optionals as
   null), tuples, tagged unions (`{ tag: payload }` or `.tag`), enums,
@@ -174,13 +185,12 @@ src/
   conversion comes later via schemas that define the target type.
 - Importing other files will be done by host functions, so the host decides
   whether it is allowed.
-- `std.os.env` only exists if the host passes an environment.
 - Integer `/` truncates, `%` is the remainder; mixed int/float gives a float.
-- A library (namespace) can have its own value (`Library.value`), e.g.
-  `std.os` = "name" with the member `std.os.theme`. Where the library is
+- A library (namespace) can have its own value (`Library.value`), e.g. a
+  host's `os` = "linux" with the member `os.theme`. Where the library is
   used as a value (operators, strings, calls, output) its own value is used.
-  `std.os.x` looks up members first, then the fields of the own value.
-  `--set std.os=...` sets the own value; `--set std.os.theme.x=...` turns
+  `os.x` looks up members first, then the fields of the own value.
+  `--set os=...` sets the own value; `--set os.theme.x=...` turns
   the value `theme` into a namespace that keeps its value.
 - Libraries are only reachable through `use` (`use tools`, then `tools.git`),
   except in a `use a.b` expression.
@@ -193,10 +203,10 @@ src/
   use std
   /// Shown in the title bar.
   name: types.string
-  port: types.int{ min: 1, max: 65535, default: 8080 }
+  port: types.int{ min: 1, max: 65535 } orelse 8080
   font: types.quantity{ unit: std.units.pt }
-  mode: types.enum(.fast, .safe){ default: .safe }
-  tags: types.list(types.string){ default: [] }
+  mode: types.enum(.fast, .safe) orelse .safe
+  tags: types.list(types.string) orelse []
   ```
 - Types: `any bool string int float number void`, `list(T)`, `optional(T)`,
   `map(T)` (any field names), `enum(.a, .b)`, `struct{ ... }`,
@@ -208,7 +218,12 @@ src/
 - `types.nothing`: a function returning nothing (`std.config`, or a library
   function with `returns: types.nothing`) may only be called directly in a
   `use` directive: `use std.config{ ... }`; anywhere else it is an error. Calling a type with an object
-  refines it: `default`, `doc`, `min`/`max` (int).
+  refines it: `doc`, `min`/`max` (int; a missing option keeps the limit,
+  `null` removes it).
+- Defaults belong to fields, not types: `T orelse value` (a `field_type`
+  value: `Type.Field` with `default`) in a schema's root or a
+  `types.struct{ ... }`. The default is checked against `T`; union fields
+  can't have defaults. `orelse` on non-type values keeps its meaning.
 - `///` comments become field docs (`Value.Field.doc`, `Type.Field.doc`).
 - Checking fills in defaults (optional fields default to null), keeps the
   schema's field order, converts quantities into the schema's unit, and
@@ -249,7 +264,8 @@ use std.config{
 use lib
 use types
 /// Greets someone.               (the doc, unless `doc:` is given)
-greet: lib.function{ params: [types.string], returns: types.string, run: .shell("echo", "Hello,", .arg(0)) }
+greet: lib.function{ params: [types.string], returns: types.string, run: [name] => "Hello, $name" }
+version: lib.function{ returns: types.string, run: .shell("git", "describe") }
 /// Only implemented by the program.
 secret: lib.function{ params: [types.string], returns: types.string }
 pi: 3.14159
@@ -261,8 +277,9 @@ os: lib.namespace{ value: "linux", members{ theme: "dark" } }
 - `run` (optional, default null): a lambda (`run: [name] => "Hi, $name"`),
   a function value (e.g. from another
   library, like a future `lua.execution{ ... }`) or `.shell(parts...)` with
-  `.arg(n)` placeholders. Arguments are checked against `params`, results
-  against `returns`; non-string shell output is read as an SDN value.
+  fixed strings and numbers (no arguments; `.shell` will be replaced later).
+  Arguments are checked against `params`, results against `returns`;
+  non-string shell output is read as an SDN value.
 - Without `run`, a call gives an `unknown` value of the `returns` type.
   Unknown values flow through operators, strings and calls; `check` and the
   LSP accept them, `convert` and `sdn.eval` report them as errors. `--cmd`
@@ -309,10 +326,9 @@ os: lib.namespace{ value: "linux", members{ theme: "dark" } }
   the last `use x` import, else before the first `use` directive, else after
   the `//!` comments. Root `use` aliases count too: `use math: std.math`
   offers `math.max`.
-- Hover on enum and decl literals (`.safe`, `.file(...)`, `.shell(...)`,
-  `.arg(0)`) shows the form and doc from the expected type; arguments of
-  decl literal calls get the form's parameter types (`ShellPart` for
-  `.shell(...)`).
+- Hover on enum and decl literals (`.safe`, `.file(...)`, `.shell(...)`)
+  shows the form and doc from the expected type; arguments of decl literal
+  calls get the form's parameter types.
 - Functions and struct fields are inserted as snippets with the closing
   bracket and the cursor inside: `std.math.max($0)`, `lib.function{$0}`.
 - Expected types also come from function parameters: inside

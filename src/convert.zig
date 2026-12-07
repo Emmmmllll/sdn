@@ -121,7 +121,7 @@ fn skipReason(format: Format, value: Value) ?[]const u8 {
         .function => "a function cannot be converted",
         .unit => "a unit cannot be converted",
         .decl_call => "a decl literal call needs a target type (use sdn.eval)",
-        .type => "a type cannot be converted",
+        .type, .field_type => "a type cannot be converted",
         .unknown => unreachable,
         .library => "a library without its own value cannot be converted",
         .float => |f| if (std.math.isFinite(f) or format == .zon) null else switch (format) {
@@ -220,7 +220,7 @@ const Out = struct {
             },
             .list => |items| try out.writeList(items, depth),
             .object => |fields| try out.writeObject(fields, depth),
-            .function, .library, .unit, .decl_call, .type, .unknown => unreachable,
+            .function, .library, .unit, .decl_call, .type, .field_type, .unknown => unreachable,
         }
     }
 

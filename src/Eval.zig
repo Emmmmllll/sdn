@@ -580,7 +580,18 @@ const Evaluator = struct {
         const lhs = try e.evalValue(d.lhs);
         if (lhs == .unknown) return e.unknownBinary(node, lhs, try e.evalValue(d.rhs));
         switch (op) {
-            .keyword_orelse => return if (lhs == .null) e.evalExpr(d.rhs) else lhs,
+            .keyword_orelse => {
+                // `T orelse value` in a schema: a field type with a default.
+                if (lhs == .type) {
+                    const default = try e.evalValue(d.rhs);
+                    var ctx: value_types.Context = .{ .arena = e.arena, .evaluator = e };
+                    return schema.withDefault(&ctx, lhs.type, default) catch |err| switch (err) {
+                        error.OutOfMemory => error.OutOfMemory,
+                        error.CallFailed => e.fail(op_token, "{s}", .{ctx.message orelse "invalid default"}),
+                    };
+                }
+                return if (lhs == .null) e.evalExpr(d.rhs) else lhs;
+            },
             .keyword_and, .keyword_or => {
                 if (lhs != .bool) return e.fail(op_token, "'{s}' needs bools, found {s}", .{ e.slice(op_token), lhs.kindName() });
                 // Short circuit.
@@ -852,6 +863,7 @@ pub fn eql(a_raw: Value, b_raw: Value) bool {
         .function => |x| x == b.function,
         .unknown => false,
         .type => |x| x == b.type,
+        .field_type => |x| x == b.field_type,
         .decl_call => |x| {
             if (!std.mem.eql(u8, x.name, b.decl_call.name) or x.args.len != b.decl_call.args.len) return false;
             for (x.args, b.decl_call.args) |p, q| if (!eql(p, q)) return false;
@@ -886,7 +898,7 @@ fn testRun(run: *TestRun, source: [:0]const u8) !void {
     run.arena = .init(testing.allocator);
     errdefer run.arena.deinit();
     const arena = run.arena.allocator();
-    run.lib = try stdlib.createStdLibrary(testing.allocator, .{});
+    run.lib = try stdlib.createStdLibrary(testing.allocator);
     errdefer run.lib.deinit(testing.allocator);
     const libraries: []const Library.Named = &.{.{ .name = "std", .library = &run.lib }};
 
@@ -1025,10 +1037,10 @@ test "libraries with their own value" {
 
     var host: Library = .{};
     defer host.deinit(gpa);
-    const os = try host.addLibrary(gpa, "os", "");
+    const os = try host.addNamespace(gpa, "os", "");
     os.value = .{ .string = "linux" };
     try os.put(gpa, "theme", .{ .string = "dark" }, "");
-    const cfg = try host.addLibrary(gpa, "cfg", "");
+    const cfg = try host.addNamespace(gpa, "cfg", "");
     cfg.value = .{ .object = &.{.{ .name = "x", .value = .{ .int = 1 } }} };
     const libraries: []const Library.Named = &.{.{ .name = "host", .library = &host }};
 

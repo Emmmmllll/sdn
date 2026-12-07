@@ -2,7 +2,7 @@
 //! units and nested libraries. Libraries are built and edited by the host
 //! program before evaluation:
 //!
-//!     var std_lib = try sdn.createStdLibrary(gpa, .{});
+//!     var std_lib = try sdn.createStdLibrary(gpa);
 //!     defer std_lib.deinit(gpa);
 //!     try std_lib.getLibrary("math").?.put(gpa, "tau", .{ .float = std.math.tau }, "2π");
 //!     _ = std_lib.remove(gpa, "os");
@@ -171,13 +171,13 @@ test "build and edit a library" {
     var lib: Library = .{};
     defer lib.deinit(gpa);
 
-    const math = try lib.addLibrary(gpa, "math", "");
+    const math = try lib.addNamespace(gpa, "math", "");
     try math.put(gpa, "pi", .{ .float = std.math.pi }, "");
     try lib.put(gpa, "answer", .{ .int = 42 }, "");
 
     try std.testing.expectEqual(@as(f64, std.math.pi), lib.getLibrary("math").?.get("pi").?.value.float);
     // Replacing a nested library frees the old one.
-    _ = try lib.addLibrary(gpa, "math", "");
+    _ = try lib.addNamespace(gpa, "math", "");
     try std.testing.expect(lib.getLibrary("math").?.get("pi") == null);
     try std.testing.expect(lib.remove(gpa, "math"));
 

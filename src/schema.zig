@@ -6,13 +6,14 @@
 //!     use std
 //!     /// The name shown in the title bar.
 //!     name: types.string
-//!     port: types.int{ min: 1, max: 65535, default: 8080 }
+//!     port: types.int{ min: 1, max: 65535 } orelse 8080
 //!     size: types.quantity{ unit: std.units.pt }
 //!     mode: types.enum(.fast, .safe)
-//!     tags: types.list(types.string){ default: [] }
+//!     tags: types.list(types.string) orelse []
 //!
-//! Calling a type with an object refines it: `default`, `doc`, and `min` /
-//! `max` for integers. `///` comments become the fields' docs.
+//! Calling a type with an object refines it: `doc`, and `min` / `max` for
+//! integers (`null` removes a limit). `T orelse value` gives a struct field
+//! a default for when it is missing. `///` comments become the fields' docs.
 //!
 //! `check` checks a value against a type, fills in defaults and converts
 //! quantities into the expected unit.
@@ -39,7 +40,7 @@ pub fn createTypesLibrary(gpa: Allocator) Allocator.Error!Library {
     try lib.put(gpa, "any", .{ .type = &.any }, "Any value.");
     try lib.put(gpa, "bool", .{ .type = &.bool }, "`true` or `false`.");
     try lib.put(gpa, "string", .{ .type = &.string }, "A string.");
-    try lib.put(gpa, "int", .{ .type = &.int(.{}) }, "An integer. Options: `min`, `max`.");
+    try lib.put(gpa, "int", .{ .type = &any_int }, "An integer. Options: `min`, `max`.");
     try lib.put(gpa, "float", .{ .type = &.float }, "A float. Integers are accepted and converted.");
     try lib.put(gpa, "number", .{ .type = &.number }, "An integer or a float.");
     try lib.put(gpa, "void", .{ .type = &.void }, "No value; for union fields without payload.");
@@ -76,7 +77,7 @@ pub fn typeOfValue(v: Value) *const Type {
     return switch (v) {
         .bool => &.bool,
         .string => &.string,
-        .int => &.int(.{}),
+        .int => &any_int,
         .float => &.float,
         .unknown => |t| t,
         else => &.any,
@@ -111,7 +112,10 @@ const union_fn: value_types.Function = .{ .call = makeUnion };
 const quantity_fn: value_types.Function = .{ .call = makeQuantity, .params = &.{&quantity_options}, .returns = &.any };
 const optional_any: Type = .optional(&.any);
 const optional_string: Type = .optional(&.string);
-const optional_int: Type = .optional(&.int(.{}));
+/// An integer without limits. A global, because `&.int(.{})` in a function
+/// would point to a temporary on the stack.
+const any_int: Type = .int(.{});
+const optional_int: Type = .optional(&any_int);
 const quantity_options: Type = .{ .kind = .{ .@"struct" = &.{
     .{ .name = "unit", .type = &optional_any, .doc = "The unit values are converted into, e.g. `std.units.pt`." },
     .{ .name = "dimension", .type = &optional_string, .doc = "What the quantity measures, e.g. `\"length\"`. Default: the unit's dimension." },
@@ -131,10 +135,10 @@ fn makeList(ctx: *Context, args: []const Value) Error!Value {
 fn makeFunctionType(ctx: *Context, args: []const Value) Error!Value {
     const arg = try ctx.expectSingleArg(struct {
         params: ?[]const Value = null,
-        rerturns: ?*const Type = null,
+        returns: ?*const Type = null,
     }, args);
     var f: Type.FunctionOptions = .{};
-    f.returns = arg.rerturns;
+    f.returns = arg.returns;
     if (arg.params) |param_list| {
         const params = try ctx.arena.alloc(*const Type, param_list.len);
         for (param_list, params) |item, *out| out.* = try ctx.expectType(item);
@@ -165,24 +169,53 @@ fn makeEnum(ctx: *Context, args: []const Value) Error!Value {
     return newType(ctx, .@"enum"(names));
 }
 
-fn fieldsOf(ctx: *Context, val: Value) Error![]const Type.Field {
+/// The field `name` declared by `value`: a type, or `T orelse default`.
+/// Null if `value` is neither.
+pub fn fieldOf(name: []const u8, doc: []const u8, value: Value) ?Type.Field {
+    return switch (value.resolved()) {
+        .type => |t| .{ .name = name, .type = t, .doc = if (doc.len != 0) doc else t.doc },
+        .field_type => |f| .{ .name = name, .type = f.type, .default = f.default, .doc = if (doc.len != 0) doc else f.type.doc },
+        else => null,
+    };
+}
+
+fn fieldsOf(ctx: *Context, val: Value, allow_defaults: bool) Error![]const Type.Field {
     const object = try ctx.expectObject(val);
     const fields = try ctx.arena.alloc(Type.Field, object.len);
     for (object, fields) |f, *out| {
-        const t = try ctx.expectType(f.value);
-        out.* = .{ .name = f.name, .type = t, .doc = if (f.doc.len != 0) f.doc else t.doc };
+        const v = f.value.resolved();
+        if (v == .field_type and !allow_defaults) return ctx.fail("'{s}': union fields can't have defaults", .{f.name});
+        out.* = fieldOf(f.name, f.doc, v) orelse return ctx.fail("'{s}' must be a type, found {s}", .{ f.name, v.kindName() });
     }
     return fields;
 }
 
 fn makeStruct(ctx: *Context, args: []const Value) Error!Value {
-    const fields = try fieldsOf(ctx, try ctx.expectSingleArgValue(args));
+    const fields = try fieldsOf(ctx, try ctx.expectSingleArgValue(args), true);
     return newType(ctx, .@"struct"("", fields));
 }
 
 fn makeUnion(ctx: *Context, args: []const Value) Error!Value {
-    const fields = try fieldsOf(ctx, try ctx.expectSingleArgValue(args));
+    const fields = try fieldsOf(ctx, try ctx.expectSingleArgValue(args), false);
     return newType(ctx, .@"union"("", fields));
+}
+
+/// `T orelse default`: the type of a struct field with the value used when
+/// the field is missing. Called by the evaluator. The default must be a `T`.
+pub fn withDefault(ctx: *Context, t: *const Type, default: Value) Error!Value {
+    var issues: std.ArrayList(Issue) = .empty;
+    const checked = try check(ctx.arena, default, t, &issues);
+    if (issues.items.len != 0) {
+        var path: std.Io.Writer.Allocating = .init(ctx.arena);
+        Ast.formatPath(issues.items[0].path, &path.writer) catch return error.OutOfMemory;
+        const sep = if (path.written().len != 0) ": " else "";
+        return ctx.fail("invalid default: {s}{s}{s}", .{ path.written(), sep, issues.items[0].message });
+    }
+    const value = try ctx.arena.create(Value);
+    value.* = checked;
+    const field = try ctx.arena.create(Type.Field);
+    field.* = .{ .name = "", .type = t, .default = value };
+    return .{ .field_type = field };
 }
 
 fn makeQuantity(ctx: *Context, args: []const Value) Error!Value {
@@ -200,12 +233,11 @@ pub fn refine(ctx: *Context, base: *const Type, args: []const Value) Error!Value
     var t = base.*;
     switch (t.kind) {
         .int => |*i| {
-            // TODO: Bug here, It is not possible to set min/max to 'null'
-            // as 'null' values are being ignored
+            // Missing: unchanged; `null`: no limit.
             const arg = try ctx.expectSingleArg(struct {
                 doc: ?[]const u8 = null,
-                min: ?i64 = null,
-                max: ?i64 = null,
+                min: ??i64 = null,
+                max: ??i64 = null,
             }, args);
             if (arg.doc) |doc| t.doc = doc;
             if (arg.min) |min| i.min = min;
@@ -224,9 +256,6 @@ pub fn refine(ctx: *Context, base: *const Type, args: []const Value) Error!Value
 /// The options of refining `t` (`T{ ... }`) as a struct type, for editors.
 pub fn refineOptions(arena: Allocator, t: *const Type) Allocator.Error!*const Type {
     var fields: std.ArrayList(Type.Field) = .empty;
-    const optional_self = try arena.create(Type);
-    optional_self.* = .{ .kind = .{ .optional = t } };
-    // try fields.append(arena, .{ .name = "default", .type = optional_self, .doc = "The value used when a field of this type is missing." });
     try fields.append(arena, .{ .name = "doc", .type = &optional_string, .doc = "The documentation, shown by editors." });
     if (t.kind == .int) {
         try fields.append(arena, .{ .name = "min", .type = &optional_int, .doc = "The smallest allowed value." });
@@ -274,10 +303,10 @@ pub const data_source: Type = .{
 /// `.shell(...)` or a function value: how a declared function runs.
 pub const execution: Type = .{
     .name = "Execution",
-    .doc = "How a library function runs: `.shell(\"cmd\", .arg(0), ...)` or a function value (e.g. from another library).",
+    .doc = "How a library function runs: a function value like `[x] => ...` or `.shell(\"cmd\", ...)`.",
     .kind = .{ .decl = .{
         .options = &.{
-            .{ .name = "shell", .params = &.{}, .variadic = true, .doc = "Runs a command. Parts are strings, numbers or the output is the result." },
+            .{ .name = "shell", .params = &.{&.any}, .variadic = true, .doc = "Runs a command made of fixed strings and numbers; its output is the result (read as the `returns` type)." },
         },
         .other = &.any,
     } },
@@ -297,12 +326,10 @@ pub fn fromDocument(arena: Allocator, value: Value, message: *[]const u8) (Alloc
     }
     const fields = try arena.alloc(Type.Field, root.object.len);
     for (root.object, fields) |f, *out| {
-        const v = f.value.resolved();
-        if (v != .type) {
-            message.* = try std.fmt.allocPrint(arena, "schema field '{s}' must be a type, found {s}", .{ f.name, v.kindName() });
+        out.* = fieldOf(f.name, f.doc, f.value) orelse {
+            message.* = try std.fmt.allocPrint(arena, "schema field '{s}' must be a type, found {s}", .{ f.name, f.value.resolved().kindName() });
             return error.InvalidSchema;
-        }
-        out.* = .{ .name = f.name, .type = v.type, .doc = if (f.doc.len != 0) f.doc else v.type.doc };
+        };
     }
     const result = try arena.create(Type);
     result.* = .{ .kind = .{ .@"struct" = fields } };
@@ -438,9 +465,8 @@ const Checker = struct {
                         try c.path.append(c.arena, .{ .field = f.name });
                         try out.append(c.arena, .{ .name = f.name, .value = try c.check(f.value, field.type), .doc = f.doc });
                         _ = c.path.pop();
-                    // } else if (field.type.default) |default| { 
-                    // // TODO: defaults over fields instead of types
-                    //
+                    } else if (field.default) |default| {
+                        try out.append(c.arena, .{ .name = field.name, .value = default.* });
                     } else if (field.type.kind == .optional) {
                         try out.append(c.arena, .{ .name = field.name, .value = .null });
                     } else {
@@ -557,7 +583,7 @@ const TestEnv = struct {
 
     fn init(env: *TestEnv) !void {
         env.arena = .init(testing.allocator);
-        env.std_lib = try stdlib.createStdLibrary(testing.allocator, .{});
+        env.std_lib = try stdlib.createStdLibrary(testing.allocator);
         env.types_lib = try createTypesLibrary(testing.allocator);
         env.libraries = try env.arena.allocator().dupe(Library.Named, &.{
             .{ .name = "std", .library = &env.std_lib },
@@ -611,11 +637,11 @@ const sample_schema =
     \\use std
     \\/// The name.
     \\name: types.string
-    \\port: types.int{ min: 1, max: 65535, default: 8080 }
+    \\port: types.int{ min: 1, max: 65535 } orelse 8080
     \\ratio: types.float
     \\size: types.quantity{ unit: std.units.pt }
     \\mode: types.enum(.fast, .safe)
-    \\tags: types.list(types.string){ default: [] }
+    \\tags: types.list(types.string) orelse []
     \\owner: types.optional(types.string)
     \\backend: types.union{ none: types.void, file: types.string }
     \\window: types.struct{ width: types.int, height: types.int }
@@ -679,6 +705,58 @@ test "check against a schema" {
     ));
 }
 
+test "refining integer limits" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const s = try env.schema(
+        \\use types
+        \\use port: types.int{ min: 1, max: 9 }
+        \\same: port{ doc: "Only the doc changes." }
+        \\open: port{ max: null }
+        \\none: port{ min: null, max: null }
+    );
+    const fields = s.kind.@"struct";
+    // A missing option leaves the limit as it is, `null` removes it.
+    try testing.expectEqual(Type.IntConstraints{ .min = 1, .max = 9 }, fields[0].type.kind.int);
+    try testing.expectEqualStrings("Only the doc changes.", fields[0].doc);
+    try testing.expectEqual(Type.IntConstraints{ .min = 1, .max = null }, fields[1].type.kind.int);
+    try testing.expectEqual(Type.IntConstraints{}, fields[2].type.kind.int);
+}
+
+test "field defaults" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const s = try env.schema(
+        \\use types
+        \\port: types.int{ min: 1 } orelse 80
+        \\server: types.struct{ host: types.string orelse "localhost", tls: types.bool }
+    );
+    // The default belongs to the field, not to the type.
+    try testing.expectEqual(@as(i64, 80), s.kind.@"struct"[0].default.?.int);
+    try testing.expectEqual(Type.IntConstraints{ .min = 1 }, s.kind.@"struct"[0].type.kind.int);
+    try testing.expectEqualStrings(
+        \\{
+        \\  "port": 80,
+        \\  "server": {
+        \\    "host": "localhost",
+        \\    "tls": true
+        \\  }
+        \\}
+        \\
+    , try env.checkSource(s, "server{ tls: true }"));
+
+    const a = env.arena.allocator();
+    var message: []const u8 = "";
+    try testing.expectError(error.InvalidSchema, load(a, "use types, a: types.int{ min: 1 } orelse 0", "s.sdn", env.libraries, &message));
+    try testing.expectEqualStrings("s.sdn:1:35: invalid default: 0 is less than the minimum 1", message);
+    try testing.expectError(error.InvalidSchema, load(a, "use types, a: types.union{ x: types.int orelse 1 }", "s.sdn", env.libraries, &message));
+    try testing.expectEqualStrings("s.sdn:1:15: 'x': union fields can't have defaults", message);
+    // `orelse` on values keeps its meaning.
+    _ = try env.schema("use types, use fallback: null orelse types.int, a: fallback");
+}
+
 test "function types" {
     var env: TestEnv = undefined;
     try env.init();
@@ -730,7 +808,7 @@ test "schema errors" {
     try testing.expectError(error.InvalidSchema, load(a, "use types, a: 1", "s.sdn", env.libraries, &message));
     try testing.expectEqualStrings("schema field 'a' must be a type, found an integer", message);
     try testing.expectError(error.InvalidSchema, load(a, "use types, a: types.int{ step: 2 }", "s.sdn", env.libraries, &message));
-    try testing.expectEqualStrings("s.sdn:1:15: 'step' is not an option of an integer", message);
+    try testing.expectEqualStrings("s.sdn:1:15: unknown field 'step', expected 'doc', 'min' or 'max'", message);
     try testing.expectError(error.InvalidSchema, load(a, "use types\na: types.list(1)", "s.sdn", env.libraries, &message));
     // `type` and `nothing` are types too.
     const s = try env.schema("use types, a: types.list(types.type), b: types.nothing");
