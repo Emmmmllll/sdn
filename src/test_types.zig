@@ -13,6 +13,9 @@ pub const Path = struct {
         name: []const u8,
 
         pub const sdn_type = &path_type;
+        pub fn fromOpaque(o: *const value_types.Opaque) Data {
+            return dataOf(o).*;
+        }
     };
 
     const view_type: value_types.Type = .@"struct"("", &.{
@@ -42,13 +45,19 @@ pub const Path = struct {
     /// `cat("a", .file("x/b"), ...)`: the texts and file names, space separated.
     const cat_fn: value_types.Function = .{ .call = cat, .params = &.{}, .rest = &arg_type, .returns = &.string };
 
+    /// `arg_type` in Zig.
+    const Arg = union(enum) {
+        text: []const u8,
+        path: Data,
+        pub const sdn_explicit = false;
+    };
+
     fn cat(ctx: *value_types.Context, args: []const Value) value_types.Error!Value {
         var w: std.Io.Writer.Allocating = .init(ctx.arena);
         for (args, 0..) |arg, i| {
-            const text = switch (arg) {
-                .string => |s| s,
-                .@"opaque" => |o| dataOf(o).name,
-                else => return ctx.fail("expected a string or Path, found {s}", .{arg.kindName()}),
+            const text = switch (try ctx.expectUnion(Arg, arg)) {
+                .text => |s| s,
+                .path => |data| data.name,
             };
             w.writer.print("{s}{s}", .{ if (i == 0) "" else " ", text }) catch return error.OutOfMemory;
         }

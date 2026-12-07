@@ -108,6 +108,9 @@ library, CLI (`sdn`), formatter and (later) language server in Zig 0.17.
 - Zig types map to opaque SDN types with `pub const sdn_type = &t` and
   `pub fn fromOpaque(*const sdn.Opaque) T` (`sdn.eval`); `.file(...)`
   resolves against `sdn_type`'s inits.
+- `ctx.expectUnion(T, value)`: converts an argument into a tagged union like
+  `sdn.eval` (by value with `sdn_explicit = false`); fails the call with the
+  conversion's message.
 - Creating opaque values in library functions: `ctx.makeOpaque(T, value)`
   (copies into `ctx.arena`) or `ctx.makeOpaqueFromPtr(T, ptr)`; both use
   `T.sdn_type` and return `*Opaque` (`.{ .@"opaque" = o }`).

@@ -414,11 +414,13 @@ test "unions chosen by the value and rest arguments" {
     const cases = [_]struct { [:0]const u8, []const u8 }{
         .{ "args: [1], one: \"x\", label: \"\"", "1:8: args[0]: expected a string or Path, found an integer\n" },
         .{ "args: [], one: .dir(\"x\"), label: \"\"", "1:11: one: none of a string or Path has an init 'dir'\n" },
+        // `cat` converts its arguments with `ctx.expectUnion`.
+        .{ "use host, args: [], one: \"x\", label: host.cat(\"a\", true)", "1:38: expected a string or Path, found a bool\n" },
     };
     for (cases) |case| {
         var d2: Diagnostics = .init(testing.allocator);
         defer d2.deinit();
-        try testing.expectError(error.InvalidDocument, eval(C, testing.allocator, case[0], .{ .diagnostics = &d2 }));
+        try testing.expectError(error.InvalidDocument, eval(C, testing.allocator, case[0], .{ .libraries = &.{.{ .name = "host", .module = &host }}, .diagnostics = &d2 }));
         var text: std.Io.Writer.Allocating = .init(testing.allocator);
         defer text.deinit();
         try text.writer.print("{f}", .{d2});

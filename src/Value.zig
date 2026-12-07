@@ -406,6 +406,20 @@ pub const Context = struct {
         return ctx.expectTuple(T, args);
     }
 
+    /// Converts `val` into the tagged union `T` like `sdn.eval` does: with
+    /// `pub const sdn_explicit = false` the field is chosen by the value
+    /// (`"x"` or a `Source`), else from `{ tag: payload }` or `.tag`.
+    /// Fails the call with the conversion's message.
+    pub fn expectUnion(ctx: *Context, T: type, val: Value) Error!T {
+        if (@typeInfo(T) != .@"union") @compileError("expectUnion: " ++ @typeName(T) ++ " is not a union");
+        const typed = @import("typed.zig");
+        var diagnostics: typed.Diagnostics = .init(ctx.arena);
+        return typed.fromValue(T, ctx.arena, val, &diagnostics) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidDocument => ctx.fail("{s}", .{if (diagnostics.messages.items.len != 0) diagnostics.messages.items[0].text else "invalid value"}),
+        };
+    }
+
     pub fn expectSingleArg(ctx: *Context, T: type, args: []const Value) Error!T {
         try ctx.expectArgsCount(args, 1);
         return ctx.expectValue(T, args[0]);
