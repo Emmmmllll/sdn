@@ -96,16 +96,13 @@ run with `sdn convert <file>`
 A lsp is built into the sdn executable (if compiled with `-Dlsp=true`):
 
 The schema and libraries can also be defined in the sdn data file with
-the `std.config` function call:
+the `std.schema` and `std.library` directives:
 
 ```
 //! Data.sdn
-use std
-use std.config{
-    schema: .file("path/to/schema.sdn"),
-    libraries{
-        example: .file("path/to/lib.sdn"),
-    }
+use std.schema(.file("path/to/schema.sdn"))
+use std.library{
+    example: .file("path/to/lib.sdn"),
 }
 
 ```

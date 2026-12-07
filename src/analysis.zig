@@ -1,13 +1,11 @@
 //! Analyzing a document: the steps every tool runs (CLI, language server,
 //! `sdn.eval`), including the document's configuration:
 //!
-//!     use std.config{
-//!       schema: .file("app.schema.sdn"),
-//!       libraries: { tools: .file("tools.sdn") },
-//!     }
+//!     use std.schema(.file("app.schema.sdn"))
+//!     use std.library{ tools: .file("tools.sdn") }
 //!
-//! 1. Parse, then resolve and evaluate only `std.config` with the program's
-//!    libraries.
+//! 1. Parse, then resolve and evaluate only the `std.schema` and `std.library`
+//!    directives with the program's libraries.
 //! 2. Load the schema and library files it names. The program can override
 //!    both; a library of the program wins over one of the same name.
 //! 3. Resolve and evaluate the whole document with all libraries, and check
@@ -32,7 +30,7 @@ const value_types = @import("Value.zig");
 const Value = value_types.Value;
 const Type = value_types.Type;
 
-/// Reads files named in `std.config`.
+/// Reads files named in `std.schema` and `std.library`.
 pub const Files = struct {
     context: ?*anyopaque = null,
     read: *const fn (context: ?*anyopaque, arena: Allocator, path: []const u8) anyerror![:0]const u8,
@@ -65,7 +63,7 @@ pub const Options = struct {
     ignore_document_libraries: bool = false,
     /// Reads the files the document names. Without it, naming files is an error.
     files: ?Files = null,
-    /// The document's directory; the paths in `std.config` are relative to it.
+    /// The document's directory; the paths in `std.schema` and `std.library` are relative to it.
     base_dir: []const u8 = ".",
     /// Recognize schema and library files by what they `use`: a file with
     /// `use lib` is a library file and gets `types` and `lib`, a file with
@@ -91,7 +89,7 @@ pub const Analysis = struct {
     /// The files the configuration names (normalized paths, also files that
     /// couldn't be read). Editors re-analyze the document when one changes.
     dependencies: []const []const u8,
-    /// Problems with what `std.config` names (unreadable or invalid files).
+    /// Problems with what `std.schema` and `std.library` name (unreadable or invalid files).
     config_errors: []const Message,
     /// Problems found by checking the document against the schema.
     schema_issues: []const schema.Issue,
@@ -120,9 +118,9 @@ pub fn analyze(arena: Allocator, source: [:0]const u8, options_in: Options) Allo
     var sema = try arena.create(Sema);
     sema.* = try Sema.analyze(arena, tree, .{ .libraries = try merge(arena, options.libraries, builtins) });
     var config: Config = .{ .arena = arena, .tree = tree, .options = options };
-    if (findConfig(tree, sema)) |config_node| {
+    if (hasConfig(tree, sema)) {
         const directives = try Eval.evaluateDirectives(arena, tree, sema, .{ .libraries = options.libraries });
-        if (directives.declValue(config_node)) |value| try config.load(config_node, value);
+        try config.loadAll(sema, directives);
     }
 
     // 2. The whole document with the configured libraries.
@@ -199,20 +197,37 @@ fn builtinsFor(arena: Allocator, tree: *const Ast) Allocator.Error![]const Modul
     return libraries.items;
 }
 
-/// The root `use std.config{ ... }` directive, if any.
-fn findConfig(tree: *const Ast, sema: *const Sema) ?Node.Index {
+const ConfigKind = enum { schema, library };
+
+/// Whether the root `use` directive `item` calls `std.schema` or `std.library`.
+fn configKind(tree: *const Ast, sema: *const Sema, item: Node.Index) ?ConfigKind {
     const tags = tree.nodes.items(.tag);
     const datas = tree.nodes.items(.data);
-    for (tree.rootItems()) |item| {
-        if (tags[item] != .use_directive) continue;
-        const expr = datas[item].lhs;
-        if (tags[expr] != .call_object and tags[expr] != .call) continue;
-        switch (sema.targets[datas[expr].lhs]) {
-            .member => |m| if (m.value == .function and m.value.function == stdlib.config_function) return item,
-            else => {},
-        }
-    }
+    if (tags[item] != .use_directive) return null;
+    const expr = datas[item].lhs;
+    if (tags[expr] != .call_object and tags[expr] != .call) return null;
+    const m = switch (sema.targets[datas[expr].lhs]) {
+        .member => |m| m,
+        else => return null,
+    };
+    if (m.value != .function) return null;
+    if (m.value.function == stdlib.schema_function) return .schema;
+    if (m.value.function == stdlib.library_function) return .library;
     return null;
+}
+
+fn hasConfig(tree: *const Ast, sema: *const Sema) bool {
+    for (tree.rootItems()) |item| if (configKind(tree, sema, item) != null) return true;
+    return false;
+}
+
+/// The single argument node of a call (`f(x)` or `f{ ... }`), if any.
+fn argNode(tree: *const Ast, call: Node.Index) ?Node.Index {
+    const data = tree.nodes.items(.data)[call];
+    if (tree.nodes.items(.tag)[call] == .call_object) return data.rhs;
+    const c = tree.extraData(data.rhs, Node.Call);
+    const args = tree.extraRange(c.args_start, c.args_end);
+    return if (args.len == 1) args[0] else null;
 }
 
 const Config = struct {
@@ -230,36 +245,56 @@ const Config = struct {
         try c.errors.append(c.arena, .{ .token = token, .text = try std.fmt.allocPrint(c.arena, fmt, args) });
     }
 
-    fn load(c: *Config, config_node: Node.Index, value: Value) Allocator.Error!void {
-        if (value != .object) return;
-        // The object literal, for pointing errors at its fields.
-        const call = c.tree.nodes.items(.data)[config_node].lhs;
-        const object: ?Node.Index = if (c.tree.nodes.items(.tag)[call] == .call_object) c.tree.nodes.items(.data)[call].rhs else null;
-        const fallback = c.tree.nodes.items(.main_token)[config_node];
-
-        for (value.object) |f| {
-            const token = fieldToken(c.tree, object, f.name) orelse fallback;
-            if (std.mem.eql(u8, f.name, "schema")) {
-                if (c.options.schema != null or c.options.ignore_document_schema) continue;
-                c.schema = switch (f.value) {
-                    .type => |t| t,
-                    else => try c.loadSchema(token, f.value.decl_call.args[0].string),
-                };
-            } else if (std.mem.eql(u8, f.name, "libraries")) {
-                if (c.options.ignore_document_libraries) continue;
-                const libraries_object = if (object) |o| valueNodeOf(c.tree, o, "libraries") else null;
-                for (f.value.object) |library| {
-                    const lib_token = if (libraries_object) |o| fieldToken(c.tree, o, library.name) orelse token else token;
-                    const loaded = try c.loadLibrary(lib_token, library.value.decl_call.args[0].string) orelse continue;
-                    try c.libraries.append(c.arena, .{ .name = library.name, .module = loaded });
-                }
+    /// Loads what the `std.schema` and `std.library` directives name.
+    fn loadAll(c: *Config, sema: *const Sema, directives: Eval.Result) Allocator.Error!void {
+        var schema_directive: ?Node.Index = null;
+        for (c.tree.rootItems()) |item| {
+            const kind = configKind(c.tree, sema, item) orelse continue;
+            const call = c.tree.nodes.items(.data)[item].lhs;
+            // `schema` in `std.schema(...)`, `lib` in `std.library{ ... }`.
+            const name_token = c.tree.lastToken(c.tree.nodes.items(.data)[call].lhs);
+            switch (kind) {
+                .schema => {
+                    if (schema_directive != null) {
+                        try c.fail(name_token, "the schema is already set by an earlier `use std.schema(...)`", .{});
+                        continue;
+                    }
+                    schema_directive = item;
+                },
+                .library => {},
+            }
+            // Errors in the directive itself are reported by the evaluator.
+            const value = directives.declValue(item) orelse continue;
+            switch (kind) {
+                .schema => {
+                    if (c.options.schema != null or c.options.ignore_document_schema) continue;
+                    c.schema = try c.loadSchema(name_token, value.decl_call.args[0].string);
+                },
+                .library => {
+                    if (c.options.ignore_document_libraries) continue;
+                    const object = if (argNode(c.tree, call)) |arg| (if (c.tree.nodes.items(.tag)[arg] == .object) arg else null) else null;
+                    for (value.object) |library| {
+                        const token = fieldToken(c.tree, object, library.name) orelse name_token;
+                        if (c.findConfigured(library.name)) {
+                            try c.fail(token, "the library '{s}' is already configured", .{library.name});
+                            continue;
+                        }
+                        const loaded = try c.loadLibrary(token, library.value.decl_call.args[0].string) orelse continue;
+                        try c.libraries.append(c.arena, .{ .name = library.name, .module = loaded });
+                    }
+                },
             }
         }
     }
 
+    fn findConfigured(c: *const Config, name: []const u8) bool {
+        for (c.libraries.items) |lib| if (std.mem.eql(u8, lib.name, name)) return true;
+        return false;
+    }
+
     fn readFile(c: *Config, token: Ast.TokenIndex, path: []const u8) Allocator.Error!?struct { []const u8, [:0]const u8 } {
         const files = c.options.files orelse {
-            try c.fail(token, "this program doesn't read files named in std.config", .{});
+            try c.fail(token, "this program doesn't read files named in `std.schema` or `std.library`", .{});
             return null;
         };
         const full = if (std.fs.path.isAbsolute(path)) path else try std.fs.path.join(c.arena, &.{ c.options.base_dir, path });
@@ -334,16 +369,6 @@ fn fieldToken(tree: *const Ast, object: ?Node.Index, name: []const u8) ?Ast.Toke
     return null;
 }
 
-/// The object literal that is the value of field `name` in `object`.
-fn valueNodeOf(tree: *const Ast, object: Node.Index, name: []const u8) ?Node.Index {
-    for (tree.containerItems(object)) |item| {
-        if (tree.nodes.items(.tag)[item] != .field) continue;
-        if (!std.mem.eql(u8, tree.identifierName(tree.nodes.items(.main_token)[item]), name)) continue;
-        const value = tree.nodes.items(.data)[item].lhs;
-        return if (tree.nodes.items(.tag)[value] == .object) value else null;
-    }
-    return null;
-}
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -378,10 +403,8 @@ test "a document configures its schema and libraries" {
         .{ "dir/tools.sdn", "use lib, use types\ngreet: lib.function{ params: [types.string], returns: types.string }\nanswer: 42" },
     } };
     const source =
-        \\use std.config{
-        \\  schema: .file("app.schema.sdn"),
-        \\  libraries: { tools: .file("tools.sdn") },
-        \\}
+        \\use std.schema(.file("app.schema.sdn"))
+        \\use std.library{ tools: .file("tools.sdn") }
         \\use tools
         \\name: "x$tools.answer"
     ;
@@ -433,13 +456,45 @@ test "configured libraries win over recognized builtins" {
     defer std_lib.deinit(testing.allocator);
     const memory: MemoryFiles = .{ .entries = &.{.{ "./mine.sdn", "use lib\nanswer: 42" }} };
     // `use lib` means the configured library here, not the builtin one.
-    const result = try analyze(arena.allocator(), "use std.config{ libraries: { lib: .file(\"mine.sdn\") } }\nuse lib\nx: lib.answer", .{
+    const result = try analyze(arena.allocator(), "use std.library{ lib: .file(\"mine.sdn\") }\nuse lib\nx: lib.answer", .{
         .libraries = &.{.{ .name = "std", .module = &std_lib }},
         .files = memory.files(),
         .builtins_by_use = true,
     });
     try testing.expect(!result.hasErrors());
     try testing.expectEqual(@as(i64, 42), result.checked.?.object[0].value.int);
+}
+
+test "several std.library directives, std.schema only once" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var std_lib = try stdlib.createStdLibrary(testing.allocator);
+    defer std_lib.deinit(testing.allocator);
+    const memory: MemoryFiles = .{ .entries = &.{
+        .{ "./a.sdn", "x: 1" },
+        .{ "./b.sdn", "y: 2" },
+        .{ "./s.sdn", "use types\nv: types.int" },
+    } };
+    const options: Options = .{
+        .libraries = &.{.{ .name = "std", .module = &std_lib }},
+        .files = memory.files(),
+    };
+    // Both forms of the call; the libraries add up.
+    const ok = try analyze(arena.allocator(), "use std.library({ a: .file(\"a.sdn\") })\nuse std.library{ b: .file(\"b.sdn\") }\nuse a, use b\nv: a.x + b.y", options);
+    try testing.expect(!ok.hasErrors());
+    try testing.expectEqual(@as(i64, 3), ok.checked.?.object[0].value.int);
+
+    const twice = try analyze(arena.allocator(),
+        \\use std.schema(.file("s.sdn"))
+        \\use std.schema(.file("s.sdn"))
+        \\use std.library{ a: .file("a.sdn") }
+        \\use std.library{ a: .file("b.sdn") }
+        \\v: 1
+    , options);
+    try testing.expectEqual(@as(usize, 2), twice.config_errors.len);
+    try testing.expectEqualStrings("the schema is already set by an earlier `use std.schema(...)`", twice.config_errors[0].text);
+    try testing.expectEqual(@as(u32, 1), twice.tree.tokenLocation(twice.config_errors[0].token).line);
+    try testing.expectEqualStrings("the library 'a' is already configured", twice.config_errors[1].text);
 }
 
 test "documents don't see types and lib" {
@@ -462,7 +517,7 @@ test "errors in configured files" {
             .{ "./bad.schema.sdn", "use lib\na: 1" },
         },
     };
-    const result = try analyze(arena.allocator(), "use std.config{ schema: .file(\"bad.schema.sdn\"), libraries: { x: .file(\"missing.sdn\") } }", .{
+    const result = try analyze(arena.allocator(), "use std.schema(.file(\"bad.schema.sdn\"))\nuse std.library{ x: .file(\"missing.sdn\") }", .{
         .libraries = &.{.{ .name = "std", .module = &std_lib }},
         .files = memory.files(),
     });

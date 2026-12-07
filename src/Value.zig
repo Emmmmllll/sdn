@@ -189,7 +189,7 @@ pub const Type = struct {
         /// A type, e.g. `types.string` (for `types.list(T)` and friends).
         type,
         /// No value: a function returning nothing can only be called in a
-        /// `use` directive, like `use std.config{ ... }`.
+        /// `use` directive, like `use std.schema(...)`.
         nothing,
         /// A function value, e.g. a lambda `[x] => x * 2`.
         function: FunctionOptions,

@@ -1,4 +1,4 @@
-//! The library of the showcase (test.sdn), configured with `std.config`.
+//! The library of the showcase (test.sdn), configured with `std.library`.
 use lib
 use types
 

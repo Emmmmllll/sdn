@@ -205,7 +205,7 @@ fn refreshDependents(server: *Server, arena: Allocator, path: []const u8, skip: 
     for (dependents.items) |dependent| try server.setDocument(arena, dependent[0], dependent[1]);
 }
 
-/// Reads files for `std.config`: the editor's text of open documents
+/// Reads files for `std.schema` and `std.library`: the editor's text of open documents
 /// (also unsaved changes), else the file on disk.
 fn readFile(context: ?*anyopaque, arena: Allocator, path: []const u8) anyerror![:0]const u8 {
     const server: *Server = @ptrCast(@alignCast(context.?));
@@ -221,7 +221,7 @@ fn readFile(context: ?*anyopaque, arena: Allocator, path: []const u8) anyerror![
 }
 
 fn setDocument(server: *Server, arena: Allocator, uri: []const u8, text: []const u8) !void {
-    // Paths in `std.config` are relative to the document's directory.
+    // Paths in `std.schema` and `std.library` are relative to the document's directory.
     const base_dir = if (try filePath(arena, uri)) |path| std.fs.path.dirname(path) orelse "." else ".";
     const doc = try ide.Document.init(server.gpa, text, .{
         .libraries = server.libraries,

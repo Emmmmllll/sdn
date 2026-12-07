@@ -73,7 +73,7 @@ pub const Document = struct {
     libraries: []const Module.Named,
     /// The schema the document is checked against, if any.
     schema: ?*const Type = null,
-    /// Problems with what `std.config` names.
+    /// Problems with what `std.schema` and `std.library` name.
     config_errors: []const analysis.Message = &.{},
     /// The schema and library files the document's configuration names.
     dependencies: []const []const u8 = &.{},
@@ -844,6 +844,11 @@ pub const Document = struct {
             }
         }
 
+        // An argument of a call: what the parameter allows.
+        if (path.len == 0 or (path[0] == '.' and isName(path[1..]))) {
+            if (try doc.argumentType(arena, start)) |t| try typeValueCompletions(arena, t, path.len != 0, &list);
+        }
+
         // Enum literals and numbers (units) have no other completions.
         if (path.len != 0 and (path[0] == '.' or std.ascii.isDigit(path[0]))) return list.items;
         const last_dot = std.mem.lastIndexOfScalar(u8, path, '.') orelse {
@@ -1018,7 +1023,7 @@ pub const Document = struct {
     }
 
     /// Where a new `use name` goes: after the last `use name` import, else
-    /// before the first `use` directive (`use std.config{ ... }`), else after
+    /// before the first `use` directive (`use std.library{ ... }`), else after
     /// the `//!` doc comments.
     fn importOffset(doc: *const Document) usize {
         var last_import: ?Node.Index = null;
@@ -1073,6 +1078,38 @@ pub const Document = struct {
     /// union fields without payload, bools, null.
     fn valueCompletions(doc: *const Document, arena: Allocator, container: Node.Index, name: []const u8, has_dot: bool, list: *std.ArrayList(Completion)) Allocator.Error!void {
         const t = fieldType(try doc.expectedType(arena, container) orelse return, name) orelse return;
+        try typeValueCompletions(arena, t, has_dot, list);
+    }
+
+    /// The parameter type of the call argument starting at `offset`:
+    /// `std.schema(|)`, `f(1, |)`.
+    fn argumentType(doc: *const Document, arena: Allocator, offset: usize) Allocator.Error!?*const Type {
+        var before = offset;
+        while (before > 0 and std.ascii.isWhitespace(doc.source[before - 1])) before -= 1;
+        if (before == 0 or (doc.source[before - 1] != '(' and doc.source[before - 1] != ',')) return null;
+        const starts = doc.tree.tokens.items(.start);
+        // The innermost call whose parentheses contain `offset`.
+        var best: ?Node.Index = null;
+        for (doc.tree.nodes.items(.tag), 0..) |node_tag, i| {
+            if (node_tag != .call) continue;
+            const node: Node.Index = @intCast(i);
+            const c = doc.tree.extraData(doc.data(node).rhs, Node.Call);
+            const open = starts[doc.mainToken(node)];
+            if (open >= offset or starts[c.r_paren] < offset) continue;
+            if (best == null or open > starts[doc.mainToken(best.?)]) best = node;
+        }
+        const call = best orelse return null;
+        const c = doc.tree.extraData(doc.data(call).rhs, Node.Call);
+        var index: usize = 0;
+        for (doc.tree.extraRange(c.args_start, c.args_end)) |arg| {
+            if (starts[doc.tree.firstToken(arg)] < offset) index += 1;
+        }
+        // The argument being typed replaces itself.
+        if (offset != before and index > 0) index -= 1;
+        return doc.paramType(arena, doc.data(call).lhs, index);
+    }
+
+    fn typeValueCompletions(arena: Allocator, t: *const Type, has_dot: bool, list: *std.ArrayList(Completion)) Allocator.Error!void {
         if (t.kind == .optional and !has_dot) try list.append(arena, .{ .label = "null", .kind = .keyword });
         const prefix = if (has_dot) "" else ".";
         switch (unwrapOptional(t).kind) {
@@ -1414,7 +1451,10 @@ fn describeValue(arena: Allocator, value: Value) Allocator.Error![]const u8 {
 /// A snippet with the closing bracket and the cursor before it:
 /// `name{$0}` if it takes a single object, else `name($0)`.
 fn callInsert(arena: Allocator, name: []const u8, function: *const @import("Value.zig").Function) Allocator.Error![]const u8 {
-    const takes_object = if (function.params) |params| params.len == 1 and unwrapType(params[0]).kind == .@"struct" else false;
+    const takes_object = if (function.params) |params| params.len == 1 and switch (unwrapType(params[0]).kind) {
+        .@"struct", .map => true,
+        else => false,
+    } else false;
     return std.fmt.allocPrint(arena, "{s}{s}", .{ try snippetEscape(arena, name), if (takes_object) "{$0}" else "($0)" });
 }
 
@@ -1808,16 +1848,20 @@ test "fields of builtin functions" {
     defer run_doc.deinit();
     try testing.expect(std.mem.startsWith(u8, try labels(a, try run_doc.completions(a, std.mem.indexOf(u8, run_source, "is: ").? + 4)), "null "));
 
-    // A document: the fields of `std.config{ ... }`.
-    const config_source = "use std.config{  }\n";
+    // A document: `std.schema(...)` and `std.library{ ... }`.
+    const config_source = "use std.\n";
     const config_doc = try Document.init(testing.allocator, config_source, options);
     defer config_doc.deinit();
-    try testing.expectEqualStrings("schema:  libraries:  ", try labels(a, try config_doc.completions(a, "use std.config{ ".len)));
-    try testing.expect(std.mem.indexOf(u8, try labels(a, try config_doc.completions(a, "use std.".len)), "config{$0} ") != null);
-    const libs_source = "use std.config{ schema: , libraries: { tools: } }\n";
+    const std_members = try labels(a, try config_doc.completions(a, "use std.".len));
+    try testing.expect(std.mem.indexOf(u8, std_members, "schema($0) ") != null);
+    try testing.expect(std.mem.indexOf(u8, std_members, "library{$0} ") != null);
+    const schema_source = "use std.schema()\n";
+    const schema_doc = try Document.init(testing.allocator, schema_source, options);
+    defer schema_doc.deinit();
+    try testing.expect(std.mem.startsWith(u8, try labels(a, try schema_doc.completions(a, "use std.schema(".len)), ".file( "));
+    const libs_source = "use std.library{ tools: }\n";
     const libs_doc = try Document.init(testing.allocator, libs_source, options);
     defer libs_doc.deinit();
-    try testing.expect(std.mem.startsWith(u8, try labels(a, try libs_doc.completions(a, std.mem.indexOf(u8, libs_source, "schema: ").? + 8)), "null .file( "));
     try testing.expect(std.mem.startsWith(u8, try labels(a, try libs_doc.completions(a, std.mem.indexOf(u8, libs_source, "tools: ").? + 7)), ".file( "));
 
     const math_source = "use std\nx: std.math.\n";
@@ -1885,7 +1929,7 @@ test "definitions in library files" {
     const memory: analysis.MemoryFiles = .{ .entries = &.{
         .{ "./tools.sdn", "use lib, use types\n\n/// Greets.\ngreet: lib.function{ params: [types.string] }\nunits{ px: lib.unit{ dimension: \"length\" } }" },
     } };
-    const source = "use std.config{ libraries: { tools: .file(\"tools.sdn\") } }\nuse tools\nx: tools.greet\ny: tools.units.px\n";
+    const source = "use std.library{ tools: .file(\"tools.sdn\") }\nuse tools\nx: tools.greet\ny: tools.units.px\n";
     const doc = try Document.init(testing.allocator, source, .{
         .libraries = &.{.{ .name = "std", .module = &std_lib }},
         .files = memory.files(),
@@ -1919,7 +1963,7 @@ test "paths to names anywhere" {
 
     const source =
         \\//! Doc.
-        \\use std.config{}
+        \\use std.library{}
         \\value{
         \\  max: 4,
         \\}
@@ -1944,7 +1988,7 @@ test "paths to names anywhere" {
     try testing.expectEqualStrings("std.math.max($0)", std_max.insert_text.?);
     try testing.expect(std_max.snippet);
     try testing.expectEqualStrings("use std\n", std_max.import.?.text);
-    try testing.expectEqual(std.mem.indexOf(u8, source, "use std.config").?, std_max.import.?.offset);
+    try testing.expectEqual(std.mem.indexOf(u8, source, "use std.library").?, std_max.import.?.offset);
     try testing.expect(find(items, "std.units.m") != null);
 
     // After an existing import, and no import once it is there.
@@ -1981,7 +2025,7 @@ test "hover on decl and enum literals" {
     const doc = try Document.init(testing.allocator, source, options);
     defer doc.deinit();
 
-    const config_source = "use std.config{ schema: .file(\"s.sdn\") }\n";
+    const config_source = "use std.schema(.file(\"s.sdn\"))\n";
     const config = try Document.init(testing.allocator, config_source, options);
     defer config.deinit();
     const file = (try config.hover(a, std.mem.indexOf(u8, config_source, "file").?)).?;

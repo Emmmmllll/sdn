@@ -1074,12 +1074,12 @@ test "libraries with their own value" {
 }
 
 test "functions that return nothing" {
-    try testEval("use std.config{}, a: 1",
+    try testEval("use std.library{}, a: 1",
         \\{"a":1}
     );
-    try testEvalError("use std, a: std.config{}", "'config' returns nothing, it can only be used as `use std.config...`");
+    try testEvalError("use std, a: std.library{}", "'library' returns nothing, it can only be used as `use std.library...`");
     // Only the call itself is allowed in the directive, not a call in its arguments.
-    try testEvalError("use std\nuse std.config{ schema: std.config{} }", "'config' returns nothing, it can only be used as `use std.config...`");
+    try testEvalError("use std\nuse std.library{ x: std.schema(.file(\"s.sdn\")) }", "'schema' returns nothing, it can only be used as `use std.schema...`");
 }
 
 test "lambdas" {

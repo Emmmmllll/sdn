@@ -35,10 +35,10 @@ pub const Options = struct {
     ignore_unknown_fields: bool = false,
     /// Receives the error messages when `eval` fails.
     diagnostics: ?*Diagnostics = null,
-    /// Reads library files named in the document's `std.config`. Without it,
+    /// Reads library files named in the document's `std.library`. Without it,
     /// documents that name files fail.
     files: ?analysis.Files = null,
-    /// The document's directory, for the paths in `std.config`.
+    /// The document's directory, for the paths in `std.schema` and `std.library`.
     base_dir: []const u8 = ".",
     /// Don't load the libraries the document configures.
     ignore_document_libraries: bool = false,
@@ -638,7 +638,7 @@ test "libraries" {
 
 test "the document's schema has no effect" {
     // `T` is the schema; the document's isn't even read.
-    const parsed = try eval(struct { a: u8 }, testing.allocator, "use std.config{ schema: .file(\"x.sdn\") }\na: 1", .{});
+    const parsed = try eval(struct { a: u8 }, testing.allocator, "use std.schema(.file(\"x.sdn\"))\na: 1", .{});
     defer parsed.deinit();
     try testing.expectEqual(@as(u8, 1), parsed.value.a);
 }

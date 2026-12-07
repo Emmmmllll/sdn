@@ -45,7 +45,7 @@ pub fn createTypesLibrary(gpa: Allocator) Allocator.Error!Module {
     try lib.put(gpa, "number", .{ .type = &.number }, "An integer or a float.");
     try lib.put(gpa, "void", .{ .type = &.void }, "No value; for union fields without payload.");
     try lib.put(gpa, "type", .{ .type = &.type }, "A type, like `types.string`. For parameters that take types.");
-    try lib.put(gpa, "nothing", .{ .type = &.nothing }, "No result: a function returning nothing can only be called in a `use` directive, like `use std.config{ ... }`.");
+    try lib.put(gpa, "nothing", .{ .type = &.nothing }, "No result: a function returning nothing can only be called in a `use` directive, like `use std.schema(...)`.");
     try lib.put(gpa, "list", .{ .function = &list_fn }, "`list(T)`: a list of `T`.");
     try lib.put(gpa, "optional", .{ .function = &optional_fn }, "`optional(T)`: `T` or null. Missing fields are null.");
     try lib.put(gpa, "enum", .{ .function = &enum_fn }, "`enum(.a, .b)`: one of the enum literals.");

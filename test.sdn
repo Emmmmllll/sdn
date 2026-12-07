@@ -8,11 +8,9 @@
 /// The runtime can override these values, but it is good to define them
 /// for the lsp without using lsp args.
 /// If they are not disabled by the runtime, they work there as well
-use std.config{
-  schema: .file("test_schema.sdn"),
-  libraries{
-    lib: .file("test_lib.sdn"),
-  },
+use std.schema(.file("test_schema.sdn"))
+use std.library{
+  lib: .file("test_lib.sdn"),
 }
 
 // this is an object literal

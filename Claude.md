@@ -129,7 +129,7 @@ src/
   Sema.zig        name resolution: scopes, `use`, paths, units -> targets + errors
   Value.zig       runtime values, units, native function interface
   Module.zig      editable modules of functions/constants/units/nested modules
-  stdlib.zig      default `std` (math, units, config); `createStdLibrary(gpa)`
+  stdlib.zig      default `std` (math, units, schema, library); `createStdLibrary(gpa)`
   Eval.zig        lazy evaluation into a `Value` tree, cycle detection
   convert.zig     Value -> JSON/ZON/SDN text, JSON/ZON -> Value
   overrides.zig   named library set, `--set`/`--cmd` style members
@@ -138,7 +138,7 @@ src/
   libfile.zig     `lib` library, library files written in SDN, `--lib name=file`
   methods.zig     methods of lists, strings and objects (`xs.map(f)`)
   libgen.zig      writes loaded libraries as library files (`sdn lib <name>`)
-  analysis.zig    the steps every tool runs, incl. `std.config`
+  analysis.zig    the steps every tool runs, incl. `std.schema`/`std.library`
   root.zig        public library module "sdn"
   main.zig        CLI: `sdn tokens|ast|check|fmt|convert <file>`
   ide.zig         editor features on byte offsets (no LSP dependency, tested)
@@ -218,9 +218,9 @@ src/
   `DataSource` (`.file("path")`).
 - `types.type`: the value must be a type (parameters of `list`, `map`,
   `optional`, `lib.function`'s `params`/`returns`).
-- `types.nothing`: a function returning nothing (`std.config`, or a library
+- `types.nothing`: a function returning nothing (`std.schema`, `std.library`, or a library
   function with `returns: types.nothing`) may only be called directly in a
-  `use` directive: `use std.config{ ... }`; anywhere else it is an error. Calling a type with an object
+  `use` directive: `use std.schema(...)`; anywhere else it is an error. Calling a type with an object
   refines it: `doc`, `min`/`max` (int; a missing option keeps the limit,
   `null` removes it).
 - Defaults belong to fields, not types: `T orelse value` (a `field_type`
@@ -234,15 +234,19 @@ src/
 - `use a.b...` without a name is a directive: it is evaluated but binds
   nothing; its path may name a library directly.
 
-## Configuration (`use std.config{ ... }`)
+## Configuration (`use std.schema(...)`, `use std.library{ ... }`)
 ```
-use std.config{
-  schema: .file("app.schema.sdn"),
-  libraries: { tools: .file("tools.sdn") },
-}
+use std.schema(.file("app.schema.sdn"))
+use std.library{ tools: .file("tools.sdn") }
 ```
+- Both return nothing, so they only work as root `use` directives.
+  `std.schema` may appear once (a second one is an error); several
+  `std.library` directives add up, a name configured twice is an error.
+  `std.library({ ... })` and `std.library{ ... }` are the same call.
+- Not `std.lib`: generated library files (`sdn lib std`) need `use lib`,
+  and a root field `lib` would collide with it.
 - Paths are relative to the document. `analysis.zig` runs the steps for
-  every tool: evaluate only `std.config` (with the program's libraries),
+  every tool: evaluate only these directives (with the program's libraries),
   load the files, then resolve/evaluate the document with all libraries and
   check it against the schema.
 - Programs override: a program schema (`--schema`, the Zig type in
@@ -308,7 +312,7 @@ os: lib.module{ value: "linux", members{ theme: "dark" } }
   `#` at a string end), formatting, semantic tokens (incl. the `#` ref end),
   hover (value + doc comments / library docs), go to definition, completion
   of paths (`meta.`, `std.math.`, `"$meta.`), works on half-typed lines.
-- With a schema (`--schema` or `std.config`): schema problems as
+- With a schema (`--schema` or `std.schema`): schema problems as
   diagnostics, hover shows "Schema: <type>", the default and the schema doc;
   completion offers the missing fields of the object at the cursor (with
   type and doc, inserting `name: ` or `name{`) and, after `name: ` /
@@ -333,12 +337,12 @@ os: lib.module{ value: "linux", members{ theme: "dark" } }
 - Functions and struct fields are inserted as snippets with the closing
   bracket and the cursor inside: `std.math.max($0)`, `lib.function{$0}`.
 - Expected types also come from function parameters: inside
-  `lib.function{ ... }`, `std.config{ ... }` etc. completion and hover use
+  `lib.function{ ... }`, `std.library{ ... }` etc. completion and hover use
   the builtin functions' signatures (`Function.params`). Completing a
   function inserts `name{` if it takes one object, else `name(`.
 - Full document sync; each change re-parses, resolves and evaluates (so
   `--cmd` functions run on every change).
-- Dependencies: documents remember the files their `std.config` names
+- Dependencies: documents remember the files their `std.schema`/`std.library` name
   (`Analysis.dependencies`). The server reads those files from open
   documents first (unsaved edits count), and re-analyzes dependents when a
   file is edited, opened, closed, or changes on disk. For disk changes it

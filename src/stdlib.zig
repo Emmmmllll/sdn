@@ -31,7 +31,8 @@ pub fn createStdLibrary(gpa: Allocator) Allocator.Error!Module {
         try units.put(gpa, unit.name, .{ .unit = unit }, "A unit of length.");
     }
 
-    try lib.put(gpa, "config", .{ .function = &config_fn }, config_fn.doc);
+    try lib.put(gpa, "schema", .{ .function = &schema_fn }, schema_fn.doc);
+    try lib.put(gpa, "library", .{ .function = &library_fn }, library_fn.doc);
 
     return lib;
 }
@@ -46,38 +47,31 @@ const length_units = [_]Unit{
     .{ .name = "px", .dimension = "length", .factor = 0.0254 / 96.0 },
 };
 
-/// `std.config`, which tools look for to find a document's configuration.
-pub const config_function = &config_fn;
-const config_fn: value_types.Function = .{
-    .call = checkConfig,
-    .params = &.{&config_type},
+/// `std.schema` and `std.library`, which tools look for to find what a
+/// document configures (see `analysis.zig`).
+pub const schema_function = &schema_fn;
+pub const library_function = &library_fn;
+const schema_fn: value_types.Function = .{
+    .call = checkSchema,
+    .params = &.{&schema.data_source},
     .returns = &.nothing,
     .doc =
-    \\`use std.config{ schema: .file("schema.sdn"), libraries: { name: .file("lib.sdn") } }`
-    \\configures how this document is read. Programs can override the schema and
-    \\libraries; the document's settings then have no effect.
+    \\`use std.schema(.file("schema.sdn"))`: the schema this document is checked
+    \\against, relative to the document. A program can set its own schema; this
+    \\one then has no effect.
     ,
 };
-const optional_source: Type = .optional(&schema.data_source);
 const source_map: Type = .map(&schema.data_source);
-const optional_source_map: Type = .optional(&source_map);
-const config_type: Type = .@"struct"(
-    "Config",
-    &.{
-        .{
-            .name = "schema",
-            .type = &optional_source,
-            .default = &.null,
-            .doc = "The schema the document is checked against: `.file(\"schema.sdn\")`, relative to the document.",
-        },
-        .{
-            .name = "libraries",
-            .type = &optional_source_map,
-            .default = &.null,
-            .doc = "Libraries the document can `use`: `{ name: .file(\"lib.sdn\") }`, relative to the document.",
-        },
-    },
-);
+const library_fn: value_types.Function = .{
+    .call = checkLibrary,
+    .params = &.{&source_map},
+    .returns = &.nothing,
+    .doc =
+    \\`use std.library{ name: .file("lib.sdn"), ... }`: library files this document can
+    \\`use`, relative to the document. A library of the program with the same
+    \\name wins.
+    ,
+};
 const optional_string: Type = .{ .kind = .{ .optional = &.string } };
 const pow_fn: value_types.Function = .{ .call = pow, .params = &.{ &.number, &.number }, .returns = &.number };
 const sqrt_fn: value_types.Function = .{ .call = sqrt, .params = &.{&.number}, .returns = &.number };
@@ -85,19 +79,18 @@ const abs_fn: value_types.Function = .{ .call = abs, .params = &.{&.number}, .re
 const min_fn: value_types.Function = .{ .call = min };
 const max_fn: value_types.Function = .{ .call = max };
 
-/// Checks the shape of `std.config{ ... }` and returns it. Tools read the
-/// value and load what it names (see `analysis.zig`).
-fn checkConfig(ctx: *Context, args: []const Value) Error!Value {
-    const config = try ctx.expectSingleArg(struct {
-        schema: ?Value = null,
-        libraries: ?[]const Value.Field = null,
-    }, args);
-    if (config.schema) |val| {
-        if (val != .type) _ = try fileOf(ctx, val, "schema");
-    }
-    if (config.libraries) |fields| {
-        for (fields) |library| _ = try fileOf(ctx, library.value, library.name);
-    }
+/// Checks `std.schema(...)` and returns its argument. Tools read it and
+/// load the file (see `analysis.zig`).
+fn checkSchema(ctx: *Context, args: []const Value) Error!Value {
+    const source = try ctx.expectSingleArgValue(args);
+    _ = try fileOf(ctx, source, "the schema");
+    return source;
+}
+
+/// Checks `std.library{ ... }` and returns its argument.
+fn checkLibrary(ctx: *Context, args: []const Value) Error!Value {
+    const libraries = try ctx.expectSingleArg([]const Value.Field, args);
+    for (libraries) |library| _ = try fileOf(ctx, library.value, library.name);
     return args[0];
 }
 
