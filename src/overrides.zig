@@ -14,28 +14,28 @@ const Ast = @import("Ast.zig");
 const Sema = @import("Sema.zig");
 const Eval = @import("Eval.zig");
 const convert = @import("convert.zig");
-const Library = @import("Library.zig");
+const Module = @import("Module.zig");
 const value_types = @import("Value.zig");
 const Value = value_types.Value;
 
 /// Top-level libraries by name. Owns everything added through it.
 pub const Libraries = struct {
-    root: Library = .{},
+    root: Module = .{},
 
     pub fn deinit(libs: *Libraries, gpa: Allocator) void {
         libs.root.deinit(gpa);
     }
 
     /// Adds an empty top-level library, or replaces one.
-    pub fn add(libs: *Libraries, gpa: Allocator, name: []const u8, doc: []const u8) Allocator.Error!*Library {
-        return libs.root.addNamespace(gpa, name, doc);
+    pub fn add(libs: *Libraries, gpa: Allocator, name: []const u8, doc: []const u8) Allocator.Error!*Module {
+        return libs.root.addModule(gpa, name, doc);
     }
 
     /// The libraries in the form `Sema` and `Eval` take.
-    pub fn named(libs: *const Libraries, arena: Allocator) Allocator.Error![]const Library.Named {
-        var result: std.ArrayList(Library.Named) = .empty;
+    pub fn named(libs: *const Libraries, arena: Allocator) Allocator.Error![]const Module.Named {
+        var result: std.ArrayList(Module.Named) = .empty;
         for (libs.root.members.keys(), libs.root.members.values()) |name, member| {
-            if (member.value == .library) try result.append(arena, .{ .name = name, .library = member.value.library });
+            if (member.value == .module) try result.append(arena, .{ .name = name, .module = member.value.module });
         }
         return result.items;
     }
@@ -45,26 +45,26 @@ pub const Libraries = struct {
     /// The library that holds the last name of `path` (`std.os` for
     /// `std.os.theme`). Missing libraries are created; a plain value on the
     /// way becomes a library with that value as its own value.
-    fn parentOf(libs: *Libraries, gpa: Allocator, path: []const u8) PathError!struct { *Library, []const u8 } {
+    fn parentOf(libs: *Libraries, gpa: Allocator, path: []const u8) PathError!struct { *Module, []const u8 } {
         var lib = &libs.root;
         var it = std.mem.splitScalar(u8, path, '.');
         var name = it.first();
         while (it.next()) |next| {
             if (name.len == 0) return error.InvalidPath;
-            lib = try lib.namespace(gpa, name) orelse return error.InvalidPath;
+            lib = try lib.submodule(gpa, name) orelse return error.InvalidPath;
             name = next;
         }
         if (name.len == 0) return error.InvalidPath;
         return .{ lib, name };
     }
 
-    /// Sets the member at `path`. If it is a library (namespace), its own
+    /// Sets the member at `path`. If it is a module, its own
     /// value is set and its members stay. Top-level names are always
     /// libraries, since documents can only `use` libraries.
     fn set(libs: *Libraries, gpa: Allocator, path: []const u8, value: Value, doc: []const u8) PathError!void {
         const lib, const name = try libs.parentOf(gpa, path);
-        if (lib == &libs.root or lib.getLibrary(name) != null) {
-            const nested = try lib.namespace(gpa, name) orelse return error.InvalidPath;
+        if (lib == &libs.root or lib.getModule(name) != null) {
+            const nested = try lib.submodule(gpa, name) orelse return error.InvalidPath;
             nested.setValue(gpa, value);
             return;
         }
@@ -155,24 +155,24 @@ test "set values and commands" {
     var libs: Libraries = .{};
     defer libs.deinit(gpa);
     const std_lib = try libs.add(gpa, "std", "");
-    _ = try std_lib.addNamespace(gpa, "os", "");
+    _ = try std_lib.addModule(gpa, "os", "");
 
     try libs.setValue(gpa, "std.os.theme", try parseValue(arena.allocator(), "\"dark\""));
     try libs.setValue(gpa, "host.build.number", try parseValue(arena.allocator(), "40 + 2"));
-    try std.testing.expectEqualStrings("dark", std_lib.getLibrary("os").?.get("theme").?.value.string);
-    try std.testing.expectEqual(@as(i64, 42), libs.root.getLibrary("host").?.getLibrary("build").?.get("number").?.value.int);
+    try std.testing.expectEqualStrings("dark", std_lib.getModule("os").?.get("theme").?.value.string);
+    try std.testing.expectEqual(@as(i64, 42), libs.root.getModule("host").?.getModule("build").?.get("number").?.value.int);
 
     try std.testing.expectError(error.InvalidPath, libs.setValue(gpa, "std..x", .null));
     // A top-level name is a library with its own value.
     try libs.setValue(gpa, "version", .{ .int = 3 });
-    try std.testing.expectEqual(@as(i64, 3), libs.root.getLibrary("version").?.value.?.int);
-    // Setting a namespace sets its own value and keeps its members.
+    try std.testing.expectEqual(@as(i64, 3), libs.root.getModule("version").?.value.?.int);
+    // Setting a module sets its own value and keeps its members.
     try libs.setValue(gpa, "std.os", .{ .string = "linux" });
-    try std.testing.expectEqualStrings("linux", std_lib.getLibrary("os").?.value.?.string);
-    try std.testing.expect(std_lib.getLibrary("os").?.get("theme") != null);
-    // A path through a value turns the value into a namespace.
+    try std.testing.expectEqualStrings("linux", std_lib.getModule("os").?.value.?.string);
+    try std.testing.expect(std_lib.getModule("os").?.get("theme") != null);
+    // A path through a value turns the value into a module.
     try libs.setValue(gpa, "std.os.theme.contrast", .{ .string = "high" });
-    const theme = std_lib.getLibrary("os").?.getLibrary("theme").?;
+    const theme = std_lib.getModule("os").?.getModule("theme").?;
     try std.testing.expectEqualStrings("dark", theme.value.?.string);
     try std.testing.expectEqualStrings("high", theme.get("contrast").?.value.string);
     try std.testing.expectError(error.InvalidValue, parseValue(arena.allocator(), "1 +"));

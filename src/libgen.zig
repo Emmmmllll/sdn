@@ -4,13 +4,13 @@
 //!
 //! Functions become `lib.function{ params: [...], returns: ... }` (without
 //! `run`: they are implemented by the program), units `lib.unit{ ... }`,
-//! nested libraries objects or `lib.namespace{ ... }`. Docs become `///`
+//! nested libraries objects or `lib.module{ ... }`. Docs become `///`
 //! comments.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
-const Library = @import("Library.zig");
+const Module = @import("Module.zig");
 const Ast = @import("Ast.zig");
 const render = @import("render.zig");
 const convert = @import("convert.zig");
@@ -39,7 +39,7 @@ pub const Result = struct {
 };
 
 /// Writes `lib` (imported as `name`) as a formatted library file.
-pub fn generate(arena: Allocator, name: []const u8, lib: *const Library) Allocator.Error!Result {
+pub fn generate(arena: Allocator, name: []const u8, lib: *const Module) Allocator.Error!Result {
     var out: Writer.Allocating = .init(arena);
     var g: Generator = .{ .arena = arena, .out = &out };
     g.write(name, lib) catch return error.OutOfMemory;
@@ -62,7 +62,7 @@ pub fn generate(arena: Allocator, name: []const u8, lib: *const Library) Allocat
 }
 
 /// The positions of the field names in a library file: root fields, nested
-/// objects and `lib.namespace{ members{ ... } }`.
+/// objects and `lib.module{ members{ ... } }`.
 fn collectPositions(
     arena: Allocator,
     tree: *const Ast,
@@ -121,7 +121,7 @@ const Generator = struct {
         }
     }
 
-    fn write(g: *Generator, name: []const u8, lib: *const Library) Error!void {
+    fn write(g: *Generator, name: []const u8, lib: *const Module) Error!void {
         try g.docLines(lib.doc, "//!", 0);
         if (lib.doc.len != 0) try g.w().writeAll("//!\n");
         try g.w().print("//! Generated from the library `{s}`. Functions are implemented by the\n//! program that provides it.\n", .{name});
@@ -134,7 +134,7 @@ const Generator = struct {
         try g.members(lib, 0);
     }
 
-    fn members(g: *Generator, lib: *const Library, depth: usize) Error!void {
+    fn members(g: *Generator, lib: *const Module, depth: usize) Error!void {
         for (lib.members.keys(), lib.members.values()) |name, member| {
             try g.w().writeByte('\n');
             try g.docLines(member.doc, "///", depth);
@@ -155,8 +155,8 @@ const Generator = struct {
             });
 
             switch (member.value) {
-                .library => |nested| if (nested.value) |own| {
-                    try g.w().writeAll(": lib.namespace{\n");
+                .module => |nested| if (nested.value) |own| {
+                    try g.w().writeAll(": lib.module{\n");
                     try g.indent(depth + 1);
                     try g.w().writeAll("value: ");
                     try g.value(own, depth + 1);
@@ -249,7 +249,7 @@ const Generator = struct {
             },
             .type => |t| try g.typeExpr(t, depth),
             .field_type => |f| try g.fieldType(f, depth),
-            .library => try out.writeAll("null // a library"),
+            .module => try out.writeAll("null // a library"),
             .decl_call => |call| {
                 try out.print(".{s}(", .{call.name});
                 for (call.args, 0..) |arg, i| {
@@ -393,15 +393,15 @@ test "generated std is a valid library file" {
     var message: []const u8 = "";
     const source = try a.dupeSentinel(u8, result.text, 0);
     const loaded = libfile.load(a, source, "std.sdn", &.{
-        .{ .name = "types", .library = &types_lib },
-        .{ .name = "lib", .library = &lib_lib },
+        .{ .name = "types", .module = &types_lib },
+        .{ .name = "lib", .module = &lib_lib },
     }, &message) catch |err| {
         std.debug.print("{s}\n{s}\n", .{ message, result.text });
         return err;
     };
-    try testing.expect(loaded.get("math").?.value.library.get("pow").?.value == .function);
-    try testing.expectEqual(@as(?f64, 0.01), loaded.get("units").?.value.library.get("cm").?.value.unit.factor);
-    try testing.expectEqualStrings("`pow(base, exponent)`", loaded.get("math").?.value.library.get("pow").?.doc);
+    try testing.expect(loaded.get("math").?.value.module.get("pow").?.value == .function);
+    try testing.expectEqual(@as(?f64, 0.01), loaded.get("units").?.value.module.get("cm").?.value.unit.factor);
+    try testing.expectEqualStrings("`pow(base, exponent)`", loaded.get("math").?.value.module.get("pow").?.doc);
 
     // Positions point at the names.
     const pow = result.find("math.pow").?;

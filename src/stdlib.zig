@@ -4,7 +4,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
-const Library = @import("Library.zig");
+const Module = @import("Module.zig");
 const value_types = @import("Value.zig");
 const Value = value_types.Value;
 const Unit = value_types.Unit;
@@ -13,11 +13,11 @@ const schema = @import("schema.zig");
 const Context = value_types.Context;
 const Error = value_types.Error;
 
-pub fn createStdLibrary(gpa: Allocator) Allocator.Error!Library {
-    var lib: Library = .{ .doc = "The SDN standard library." };
+pub fn createStdLibrary(gpa: Allocator) Allocator.Error!Module {
+    var lib: Module = .{ .doc = "The SDN standard library." };
     errdefer lib.deinit(gpa);
 
-    const math = try lib.addNamespace(gpa, "math", "Math functions and constants.");
+    const math = try lib.addModule(gpa, "math", "Math functions and constants.");
     try math.put(gpa, "pi", .{ .float = std.math.pi }, "The ratio of a circle's circumference to its diameter.");
     try math.put(gpa, "e", .{ .float = std.math.e }, "Euler's number.");
     try math.put(gpa, "pow", .{ .function = &pow_fn }, "`pow(base, exponent)`");
@@ -26,7 +26,7 @@ pub fn createStdLibrary(gpa: Allocator) Allocator.Error!Library {
     try math.put(gpa, "min", .{ .function = &min_fn }, "`min(a, b, ...)`");
     try math.put(gpa, "max", .{ .function = &max_fn }, "`max(a, b, ...)`");
 
-    const units = try lib.addNamespace(gpa, "units", "Units for quantities like `12pt`. Bind them with `use pt: std.units.pt`.");
+    const units = try lib.addModule(gpa, "units", "Units for quantities like `12pt`. Bind them with `use pt: std.units.pt`.");
     for (&length_units) |*unit| {
         try units.put(gpa, unit.name, .{ .unit = unit }, "A unit of length.");
     }
@@ -181,9 +181,9 @@ test "std library functions" {
     defer arena.deinit();
     var ctx: Context = .{ .arena = arena.allocator() };
 
-    const math = lib.get("math").?.value.library;
+    const math = lib.get("math").?.value.module;
     const call = struct {
-        fn call(c: *Context, l: *const Library, name: []const u8, args: []const Value) Error!Value {
+        fn call(c: *Context, l: *const Module, name: []const u8, args: []const Value) Error!Value {
             return l.get(name).?.value.function.call(c, args);
         }
     }.call;
@@ -193,5 +193,5 @@ test "std library functions" {
     try std.testing.expectError(error.CallFailed, call(&ctx, math, "pow", &.{.{ .int = 2 }}));
     try std.testing.expectEqualStrings("expected 2 argument(s), found 1", ctx.message.?);
 
-    try std.testing.expect(lib.get("units").?.value.library.get("pt").?.value == .unit);
+    try std.testing.expect(lib.get("units").?.value.module.get("pt").?.value == .unit);
 }

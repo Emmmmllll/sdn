@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const Library = @import("Library.zig");
+const Module = @import("Module.zig");
 
 pub const Value = union(enum) {
     null,
@@ -18,7 +18,7 @@ pub const Value = union(enum) {
     /// Fields in the order they were written.
     object: []const Field,
     function: *const Function,
-    library: *const Library,
+    module: *const Module,
     unit: *const Unit,
     /// `.name(args)` or `.name{ ... }`: a call of a decl literal. It is
     /// resolved when the value is converted into a Zig type that has a
@@ -30,7 +30,7 @@ pub const Value = union(enum) {
     /// value used when the field is missing. `name` is empty.
     field_type: *const Type.Field,
     /// A value of this type that is only known when the program runs, e.g.
-    /// the result of a library function declared without `run`.
+    /// the result of a library function declared without `is`.
     unknown: *const Type,
 
     pub const DeclCall = struct {
@@ -55,11 +55,11 @@ pub const Value = union(enum) {
         float: f64,
     };
 
-    /// A library with its own value stands for that value wherever a plain
+    /// A module with its own value stands for that value wherever a plain
     /// value is needed. Other values are returned unchanged.
     pub fn resolved(value: Value) Value {
         var v = value;
-        while (v == .library) v = v.library.value orelse break;
+        while (v == .module) v = v.module.value orelse break;
         return v;
     }
 
@@ -76,7 +76,7 @@ pub const Value = union(enum) {
             .list => "a list",
             .object => "an object",
             .function => "a function",
-            .library => "a library",
+            .module => "a module",
             .unit => "a unit",
             .decl_call => "a decl literal call",
             .type => "a type",
@@ -270,7 +270,7 @@ pub const Context = struct {
         if (T == *const Type) return ctx.expectType(val);
         if (T == Value) return val;
         if (T == *const Unit) return ctx.expectUnit(val);
-        if (T == *const Library) return ctx.expectLibrary(val);
+        if (T == *const Module) return ctx.expectModule(val);
         if (T == *const Function) return ctx.expectFunction(val);
         return switch (@typeInfo(T)) {
             .int => @compileError("Only i64 integers are supported"),
@@ -433,10 +433,10 @@ pub const Context = struct {
             else => ctx.fail("expected a unit, found {s}", .{value.kindName()}),
         };
     }
-    pub fn expectLibrary(ctx: *Context, value: Value) Error!*const Library {
+    pub fn expectModule(ctx: *Context, value: Value) Error!*const Module {
         return switch (value) {
-            .library => |t| t,
-            else => ctx.fail("expected a library, found {s}", .{value.kindName()}),
+            .module => |t| t,
+            else => ctx.fail("expected a module, found {s}", .{value.kindName()}),
         };
     }
     pub fn expectFunction(ctx: *Context, value: Value) Error!*const Function {

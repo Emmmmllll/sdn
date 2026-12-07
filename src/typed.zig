@@ -22,7 +22,7 @@ const Ast = @import("Ast.zig");
 const Sema = @import("Sema.zig");
 const Eval = @import("Eval.zig");
 const analysis = @import("analysis.zig");
-const Library = @import("Library.zig");
+const Module = @import("Module.zig");
 const stdlib = @import("stdlib.zig");
 const Value = @import("Value.zig").Value;
 
@@ -30,7 +30,7 @@ pub const Options = struct {
     /// Provide the default `std` library. A library named "std" in
     /// `libraries` takes precedence.
     add_std: bool = true,
-    libraries: []const Library.Named = &.{},
+    libraries: []const Module.Named = &.{},
     /// Fields that `T` doesn't have are ignored instead of an error.
     ignore_unknown_fields: bool = false,
     /// Receives the error messages when `eval` fails.
@@ -114,12 +114,12 @@ pub fn eval(comptime T: type, gpa: Allocator, source: [:0]const u8, options: Opt
     const a = arena.allocator();
     const diag = options.diagnostics;
 
-    var libraries: std.ArrayList(Library.Named) = .empty;
+    var libraries: std.ArrayList(Module.Named) = .empty;
     try libraries.appendSlice(a, options.libraries);
     if (options.add_std) {
-        const std_lib = try a.create(Library);
+        const std_lib = try a.create(Module);
         std_lib.* = try stdlib.createStdLibrary(a);
-        try libraries.append(a, .{ .name = "std", .library = std_lib });
+        try libraries.append(a, .{ .name = "std", .module = std_lib });
     }
 
     // `T` is the schema, so the document's schema has no effect.
@@ -619,13 +619,13 @@ test "unknown fields" {
 }
 
 test "libraries" {
-    var host: Library = .{};
+    var host: Module = .{};
     defer host.deinit(testing.allocator);
     try host.put(testing.allocator, "version", .{ .int = 3 }, "");
 
     const S = struct { v: u8, pi: f64 };
     const parsed = try eval(S, testing.allocator, "use host, use std, v: host.version, pi: std.math.pi", .{
-        .libraries = &.{.{ .name = "host", .library = &host }},
+        .libraries = &.{.{ .name = "host", .module = &host }},
     });
     defer parsed.deinit();
     try testing.expectEqual(@as(u8, 3), parsed.value.v);

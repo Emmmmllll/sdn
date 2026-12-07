@@ -10,7 +10,7 @@ const TokenIndex = Ast.TokenIndex;
 const Token = @import("Tokenizer.zig").Token;
 const Sema = @import("Sema.zig");
 const Eval = @import("Eval.zig");
-const Library = @import("Library.zig");
+const Module = @import("Module.zig");
 const Value = @import("Value.zig").Value;
 const Type = @import("Value.zig").Type;
 const schema = @import("schema.zig");
@@ -70,7 +70,7 @@ pub const Document = struct {
     sema: *const Sema,
     /// Null if the document has syntax errors.
     result: ?Eval.Result,
-    libraries: []const Library.Named,
+    libraries: []const Module.Named,
     /// The schema the document is checked against, if any.
     schema: ?*const Type = null,
     /// Problems with what `std.config` names.
@@ -192,8 +192,8 @@ pub const Document = struct {
         return if (doc.tag(decl) == .use) doc.mainToken(decl) + 1 else doc.mainToken(decl);
     }
 
-    fn findLibrary(doc: *const Document, name: []const u8) ?*const Library {
-        for (doc.libraries) |lib| if (std.mem.eql(u8, lib.name, name)) return lib.library;
+    fn findLibrary(doc: *const Document, name: []const u8) ?*const Module {
+        for (doc.libraries) |lib| if (std.mem.eql(u8, lib.name, name)) return lib.module;
         return null;
     }
 
@@ -286,7 +286,7 @@ pub const Document = struct {
     fn calleeValue(doc: *const Document, callee: Node.Index) ?Value {
         const value: Value = switch (doc.sema.targets[callee]) {
             .member => |m| m.value,
-            .library => |lib| .{ .library = lib },
+            .module => |lib| .{ .module = lib },
             .param => return null,
             .field, .use => |decl| blk: {
                 const result = doc.result orelse return null;
@@ -528,7 +528,7 @@ pub const Document = struct {
                 .field => .{ .type = .property },
                 .use => |use| .{ .type = doc.useType(use) },
                 .member => |m| .{ .type = valueType(m.value) },
-                .library => .{ .type = .namespace },
+                .module => .{ .type = .namespace },
                 .param => .{ .type = .parameter },
                 .none => .{ .type = if (doc.tag(node) == .field_access) .property else .variable },
             },
@@ -546,7 +546,7 @@ pub const Document = struct {
     fn valueType(value: Value) TokenType {
         return switch (value) {
             .function => .function,
-            .library => .namespace,
+            .module => .namespace,
             .unit => .type,
             else => .property,
         };
@@ -564,7 +564,7 @@ pub const Document = struct {
             .identifier, .field_access, .unit_literal => switch (doc.sema.targets[node]) {
                 .field, .use => |decl| try doc.describeDecl(arena, decl),
                 .member => |m| try describeMember(arena, doc.tree.identifierName(token), m),
-                .library => |lib| try std.fmt.allocPrint(arena, "library\n\n{s}", .{lib.doc}),
+                .module => |lib| try std.fmt.allocPrint(arena, "library\n\n{s}", .{lib.doc}),
                 .param => |param| try doc.describeParam(arena, param),
                 .none => null,
             },
@@ -701,7 +701,7 @@ pub const Document = struct {
         return w.written();
     }
 
-    fn describeMember(arena: Allocator, name: []const u8, member: *const Library.Member) Allocator.Error![]const u8 {
+    fn describeMember(arena: Allocator, name: []const u8, member: *const Module.Member) Allocator.Error![]const u8 {
         var w: std.Io.Writer.Allocating = .init(arena);
         const out = &w.writer;
         out.print("```sdn\n{s}: ", .{name}) catch return error.OutOfMemory;
@@ -717,7 +717,7 @@ pub const Document = struct {
         /// In this document.
         local: Loc,
         /// In a library file.
-        file: struct { path: []const u8, location: ?Library.Location },
+        file: struct { path: []const u8, location: ?Module.Location },
         /// In a library without a file; `libgen` can write it. `library` is
         /// the top-level library's name, `member` the dotted path inside it
         /// ("" for the library itself).
@@ -740,7 +740,7 @@ pub const Document = struct {
                 else
                     .{ .local = doc.tokenLoc(doc.declName(decl)) },
                 .member => |m| doc.memberDefinition(arena, m),
-                .library => |lib| doc.libraryDefinition(arena, lib),
+                .module => |lib| doc.libraryDefinition(arena, lib),
                 .param => |param| .{ .local = doc.tokenLoc(doc.mainToken(param)) },
                 .none => null,
             },
@@ -748,20 +748,20 @@ pub const Document = struct {
         };
     }
 
-    fn findLibraryNamed(doc: *const Document, name: []const u8) ?*const Library {
-        for (doc.libraries) |lib| if (std.mem.eql(u8, lib.name, name)) return lib.library;
+    fn findLibraryNamed(doc: *const Document, name: []const u8) ?*const Module {
+        for (doc.libraries) |lib| if (std.mem.eql(u8, lib.name, name)) return lib.module;
         return null;
     }
 
     /// Where a member (or nested library) lives: its top-level library, the
     /// path inside it and the library that holds it.
-    const Found = struct { top: []const u8, path: []const u8, owner: *const Library };
+    const Found = struct { top: []const u8, path: []const u8, owner: *const Module };
 
-    fn find(doc: *const Document, arena: Allocator, member: ?*const Library.Member, library: ?*const Library) Allocator.Error!?Found {
+    fn find(doc: *const Document, arena: Allocator, member: ?*const Module.Member, library: ?*const Module) Allocator.Error!?Found {
         var path: std.ArrayList([]const u8) = .empty;
         for (doc.libraries) |top| {
-            if (library != null and top.library == library.?) return .{ .top = top.name, .path = "", .owner = top.library };
-            if (try search(arena, top.library, member, library, &path, 0)) |owner| {
+            if (library != null and top.module == library.?) return .{ .top = top.name, .path = "", .owner = top.module };
+            if (try search(arena, top.module, member, library, &path, 0)) |owner| {
                 return .{ .top = top.name, .path = try std.mem.join(arena, ".", path.items), .owner = owner };
             }
         }
@@ -770,32 +770,32 @@ pub const Document = struct {
 
     fn search(
         arena: Allocator,
-        lib: *const Library,
-        member: ?*const Library.Member,
-        library: ?*const Library,
+        lib: *const Module,
+        member: ?*const Module.Member,
+        library: ?*const Module,
         path: *std.ArrayList([]const u8),
         depth: usize,
-    ) Allocator.Error!?*const Library {
+    ) Allocator.Error!?*const Module {
         if (depth > 16) return null;
         for (lib.members.keys(), lib.members.values()) |name, *m| {
             try path.append(arena, name);
             if (member != null and m == member.?) return lib;
-            if (m.value == .library) {
-                if (library != null and m.value.library == library.?) return lib;
-                if (try search(arena, m.value.library, member, library, path, depth + 1)) |owner| return owner;
+            if (m.value == .module) {
+                if (library != null and m.value.module == library.?) return lib;
+                if (try search(arena, m.value.module, member, library, path, depth + 1)) |owner| return owner;
             }
             _ = path.pop();
         }
         return null;
     }
 
-    fn memberDefinition(doc: *const Document, arena: Allocator, member: *const Library.Member) Allocator.Error!?Definition {
+    fn memberDefinition(doc: *const Document, arena: Allocator, member: *const Module.Member) Allocator.Error!?Definition {
         const found = try doc.find(arena, member, null) orelse return null;
         if (found.owner.source_path) |path| return .{ .file = .{ .path = path, .location = member.location } };
         return .{ .generated = .{ .library = found.top, .member = found.path } };
     }
 
-    fn libraryDefinition(doc: *const Document, arena: Allocator, library: *const Library) Allocator.Error!?Definition {
+    fn libraryDefinition(doc: *const Document, arena: Allocator, library: *const Module) Allocator.Error!?Definition {
         const found = try doc.find(arena, null, library) orelse return null;
         if (library.source_path) |path| {
             // A nested library: its name in the owner's file.
@@ -918,7 +918,7 @@ pub const Document = struct {
                 try doc.objectPaths(arena, value, prefix, replace, &path, &seen, list);
             } else if (tag_ == .use) switch (doc.resolvePlace(.{ .decl = item }, 0)) {
                 .object => |object| try doc.objectPaths(arena, object, prefix, replace, &path, &seen, list),
-                .library => |lib| try libraryPaths(arena, lib, prefix, replace, &path, &seen, list, null, 0),
+                .module => |lib| try libraryPaths(arena, lib, prefix, replace, &path, &seen, list, null, 0),
                 else => {},
             };
         }
@@ -936,7 +936,7 @@ pub const Document = struct {
             };
             try path.append(arena, lib.name);
             defer _ = path.pop();
-            try libraryPaths(arena, lib.library, prefix, replace, &path, &seen, list, if (import_text) |t| .{ .offset = import, .text = t } else null, 0);
+            try libraryPaths(arena, lib.module, prefix, replace, &path, &seen, list, if (import_text) |t| .{ .offset = import, .text = t } else null, 0);
         }
     }
 
@@ -979,7 +979,7 @@ pub const Document = struct {
 
     fn libraryPaths(
         arena: Allocator,
-        lib: *const Library,
+        lib: *const Module,
         prefix: []const u8,
         replace: Loc,
         path: *std.ArrayList([]const u8),
@@ -999,7 +999,7 @@ pub const Document = struct {
                         .label = full,
                         .kind = switch (member.value) {
                             .function => .function,
-                            .library => .module,
+                            .module => .module,
                             .unit => .unit,
                             else => .constant,
                         },
@@ -1013,7 +1013,7 @@ pub const Document = struct {
                     });
                 }
             }
-            if (member.value == .library) try libraryPaths(arena, member.value.library, prefix, replace, path, seen, list, import, depth + 1);
+            if (member.value == .module) try libraryPaths(arena, member.value.module, prefix, replace, path, seen, list, import, depth + 1);
         }
     }
 
@@ -1115,7 +1115,7 @@ pub const Document = struct {
         }
         for (doc.libraries) |lib| {
             if ((try seen.getOrPut(arena, lib.name)).found_existing) continue;
-            try list.append(arena, .{ .label = lib.name, .kind = .module, .detail = "library", .documentation = lib.library.doc });
+            try list.append(arena, .{ .label = lib.name, .kind = .module, .detail = "library", .documentation = lib.module.doc });
         }
         for ([_][]const u8{ "use", "if", "else", "switch", "true", "false", "null", "and", "or", "orelse" }) |keyword| {
             try list.append(arena, .{ .label = keyword, .kind = .keyword });
@@ -1150,7 +1150,7 @@ pub const Document = struct {
         /// A `field` or `use` node.
         decl: Node.Index,
         object: Node.Index,
-        library: *const Library,
+        module: *const Module,
         value: Value,
         /// A list or string: only methods.
         methods: methods_mod.Receiver,
@@ -1188,7 +1188,7 @@ pub const Document = struct {
         for (doc.tree.nodes.items(.tag), 0..) |t, i| {
             if (t == .use and std.mem.eql(u8, doc.tree.identifierName(doc.declName(@intCast(i))), name)) return .{ .decl = @intCast(i) };
         }
-        if (doc.findLibrary(name)) |lib| return .{ .library = lib };
+        if (doc.findLibrary(name)) |lib| return .{ .module = lib };
         return .none;
     }
 
@@ -1198,7 +1198,7 @@ pub const Document = struct {
         switch (place) {
             .decl => |decl| {
                 const value = doc.data(decl).lhs;
-                if (value == 0) return if (doc.findLibrary(doc.tree.identifierName(doc.declName(decl)))) |lib| .{ .library = lib } else .none;
+                if (value == 0) return if (doc.findLibrary(doc.tree.identifierName(doc.declName(decl)))) |lib| .{ .module = lib } else .none;
                 const from_source = doc.placeOfExpr(value, depth + 1);
                 if (from_source != .none) return from_source;
                 if (doc.result) |result| if (result.declValue(decl)) |v| return placeOfValue(v);
@@ -1215,7 +1215,7 @@ pub const Document = struct {
             .identifier, .field_access => switch (doc.sema.targets[expr]) {
                 .field, .use => |decl| doc.resolvePlace(.{ .decl = decl }, depth + 1),
                 .member => |m| placeOfValue(m.value),
-                .library => |lib| .{ .library = lib },
+                .module => |lib| .{ .module = lib },
                 .param => |param| doc.paramPlace(param, depth + 1),
                 .none => .none,
             },
@@ -1287,7 +1287,7 @@ pub const Document = struct {
 
     fn placeOfValue(value: Value) Place {
         return switch (value) {
-            .library => |lib| .{ .library = lib },
+            .module => |lib| .{ .module = lib },
             .object => .{ .value = value },
             .list => .{ .methods = .list },
             .string => .{ .methods = .string },
@@ -1313,7 +1313,7 @@ pub const Document = struct {
             .object => |object| for (doc.tree.containerItems(object)) |item| {
                 if (doc.tag(item) == .field and std.mem.eql(u8, doc.tree.identifierName(doc.mainToken(item)), name)) return .{ .decl = item };
             },
-            .library => |lib| {
+            .module => |lib| {
                 if (lib.get(name)) |m| return placeOfValue(m.value);
                 if (lib.value) |own| return doc.memberPlace(placeOfValue(own), name, depth + 1);
             },
@@ -1344,13 +1344,13 @@ pub const Document = struct {
                 }
                 try methodCompletions(arena, .object, list);
             },
-            .library => |lib| {
+            .module => |lib| {
                 for (lib.members.keys(), lib.members.values()) |name, member| {
                     try list.append(arena, .{
                         .label = name,
                         .kind = switch (member.value) {
                             .function => .function,
-                            .library => .module,
+                            .module => .module,
                             .unit => .unit,
                             else => .constant,
                         },
@@ -1501,7 +1501,7 @@ pub fn writePreview(w: *std.Io.Writer, value: Value, depth: usize) std.Io.Writer
             try w.writeAll(")");
             if (f.returns) |r| try w.print(" -> {s}", .{schema.describe(r)});
         },
-        .library => |lib| if (lib.value) |own| try writePreview(w, own, depth) else try w.writeAll("library"),
+        .module => |lib| if (lib.value) |own| try writePreview(w, own, depth) else try w.writeAll("library"),
         // Units declared with `lib.unit` get their name only when the library is loaded.
         .unit => |u| if (u.name.len != 0) try w.print("unit {s} ({s})", .{ u.name, u.dimension }) else try w.print("unit ({s})", .{u.dimension}),
         .decl_call => |call| try w.print(".{s}(…)", .{call.name}),
@@ -1521,14 +1521,14 @@ const testing = std.testing;
 const stdlib = @import("stdlib.zig");
 
 const TestDoc = struct {
-    lib: Library,
+    lib: Module,
     doc: *Document,
     arena: std.heap.ArenaAllocator,
 
     fn init(t: *TestDoc, source: []const u8) !void {
         t.lib = try stdlib.createStdLibrary(testing.allocator);
         t.arena = .init(testing.allocator);
-        const libs = try t.arena.allocator().dupe(Library.Named, &.{.{ .name = "std", .library = &t.lib }});
+        const libs = try t.arena.allocator().dupe(Module.Named, &.{.{ .name = "std", .module = &t.lib }});
         t.doc = try Document.init(testing.allocator, source, .{ .libraries = libs });
     }
 
@@ -1687,7 +1687,7 @@ test "schema problems are diagnostics" {
     t.arena = .init(testing.allocator);
     defer t.arena.deinit();
     const a = t.arena.allocator();
-    const libs: []const Library.Named = &.{ .{ .name = "std", .library = &t.lib }, .{ .name = "types", .library = &types_lib } };
+    const libs: []const Module.Named = &.{ .{ .name = "std", .module = &t.lib }, .{ .name = "types", .module = &types_lib } };
     var message: []const u8 = "";
     const s = try schema.load(a, "use types\nport: types.int{ max: 9 }\nname: types.string", "s.sdn", libs, &message);
 
@@ -1709,7 +1709,7 @@ test "schema completion and hover" {
     t.arena = .init(testing.allocator);
     defer t.arena.deinit();
     const a = t.arena.allocator();
-    const libs: []const Library.Named = &.{ .{ .name = "std", .library = &t.lib }, .{ .name = "types", .library = &types_lib } };
+    const libs: []const Module.Named = &.{ .{ .name = "std", .module = &t.lib }, .{ .name = "types", .module = &types_lib } };
     var message: []const u8 = "";
     const s = try schema.load(a,
         \\use types
@@ -1771,7 +1771,7 @@ test "fields of builtin functions" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const options: Options = .{ .libraries = &.{.{ .name = "std", .library = &std_lib }}, .builtins_by_use = true };
+    const options: Options = .{ .libraries = &.{.{ .name = "std", .module = &std_lib }}, .builtins_by_use = true };
     const labels = struct {
         fn labels(alloc: Allocator, items: []const Completion) ![]const u8 {
             var out: std.ArrayList(u8) = .empty;
@@ -1794,7 +1794,7 @@ test "fields of builtin functions" {
     try testing.expect(std.mem.indexOf(u8, hover_text, "The result type.") != null);
     // Functions taking one object complete with `{`, others with `(`.
     const members = try labels(a, try doc.completions(a, std.mem.indexOf(u8, source, "lib.").? + 4));
-    try testing.expectEqualStrings("function{$0} unit{$0} namespace{$0} ", members);
+    try testing.expectEqualStrings("function{$0} unit{$0} module{$0} ", members);
 
     // Refining a type: its options.
     const refine_source = "use types\nport: types.int{  }\n";
@@ -1832,7 +1832,7 @@ test "types of lambda parameters" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const options: Options = .{ .libraries = &.{.{ .name = "std", .library = &std_lib }}, .builtins_by_use = true };
+    const options: Options = .{ .libraries = &.{.{ .name = "std", .module = &std_lib }}, .builtins_by_use = true };
     const labels = struct {
         fn labels(alloc: Allocator, items: []const Completion) ![]const u8 {
             var out: std.ArrayList(u8) = .empty;
@@ -1887,7 +1887,7 @@ test "definitions in library files" {
     } };
     const source = "use std.config{ libraries: { tools: .file(\"tools.sdn\") } }\nuse tools\nx: tools.greet\ny: tools.units.px\n";
     const doc = try Document.init(testing.allocator, source, .{
-        .libraries = &.{.{ .name = "std", .library = &std_lib }},
+        .libraries = &.{.{ .name = "std", .module = &std_lib }},
         .files = memory.files(),
     });
     defer doc.deinit();
@@ -1909,7 +1909,7 @@ test "paths to names anywhere" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const options: Options = .{ .libraries = &.{.{ .name = "std", .library = &std_lib }} };
+    const options: Options = .{ .libraries = &.{.{ .name = "std", .module = &std_lib }} };
     const find = struct {
         fn find(items: []const Completion, label: []const u8) ?Completion {
             for (items) |item| if (std.mem.eql(u8, item.label, label)) return item;
@@ -1975,7 +1975,7 @@ test "hover on decl and enum literals" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const options: Options = .{ .libraries = &.{.{ .name = "std", .library = &std_lib }}, .builtins_by_use = true };
+    const options: Options = .{ .libraries = &.{.{ .name = "std", .module = &std_lib }}, .builtins_by_use = true };
 
     const source = "use lib, use types\nm: types.enum(.a, .b)\n";
     const doc = try Document.init(testing.allocator, source, options);
@@ -1993,7 +1993,7 @@ test "documents being typed" {
     const source = @embedFile("test.sdn");
     var lib = try stdlib.createStdLibrary(testing.allocator);
     defer lib.deinit(testing.allocator);
-    const libs: []const Library.Named = &.{.{ .name = "std", .library = &lib }};
+    const libs: []const Module.Named = &.{.{ .name = "std", .module = &lib }};
     var len: usize = 0;
     while (len <= source.len) : (len += 7) {
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);

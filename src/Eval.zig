@@ -14,7 +14,7 @@ const Node = Ast.Node;
 const TokenIndex = Ast.TokenIndex;
 const Token = @import("Tokenizer.zig").Token;
 const Sema = @import("Sema.zig");
-const Library = @import("Library.zig");
+const Module = @import("Module.zig");
 const schema = @import("schema.zig");
 const methods = @import("methods.zig");
 const value_types = @import("Value.zig");
@@ -46,7 +46,7 @@ pub const Result = struct {
 };
 
 pub const Options = struct {
-    libraries: []const Library.Named = &.{},
+    libraries: []const Module.Named = &.{},
 };
 
 /// Evaluates the whole document. Values and messages are allocated in `arena`.
@@ -144,7 +144,7 @@ const Evaluator = struct {
     arena: Allocator,
     tree: *const Ast,
     sema: *const Sema,
-    libraries: []const Library.Named,
+    libraries: []const Module.Named,
     options: Options,
     /// Memoized values of `field`, `use` and `use_directive` nodes.
     slots: []Slot,
@@ -221,7 +221,7 @@ const Evaluator = struct {
     fn importLibrary(e: *Evaluator, name_token: TokenIndex) EvalError!Value {
         const name = e.nameOf(name_token);
         for (e.libraries) |lib| {
-            if (std.mem.eql(u8, lib.name, name)) return .{ .library = lib.library };
+            if (std.mem.eql(u8, lib.name, name)) return .{ .module = lib.module };
         }
         return e.fail(name_token, "unknown library '{s}'", .{name});
     }
@@ -254,7 +254,7 @@ const Evaluator = struct {
         return switch (target) {
             .field, .use => |decl| e.evalDecl(decl),
             .member => |m| m.value,
-            .library => |lib| .{ .library = lib },
+            .module => |lib| .{ .module = lib },
             .param => |param| e.paramValue(param),
             .none => e.fail(e.mainToken(node), "unknown name '{s}'", .{e.slice(e.mainToken(node))}),
         };
@@ -465,7 +465,7 @@ const Evaluator = struct {
             .object => |fields| for (fields) |field| {
                 if (std.mem.eql(u8, field.name, name)) return field.value;
             },
-            .library => |lib| {
+            .module => |lib| {
                 if (lib.get(name)) |m| return m.value;
                 // Then the fields of the library's own value.
                 if (lib.value) |own| return e.member(own, name_token);
@@ -474,7 +474,7 @@ const Evaluator = struct {
         }
         // Methods: `xs.map(...)`, `name.upper()`, `config.keys()`.
         if (methods.receiverOf(base)) |receiver| if (methods.find(receiver, name)) |method| return methods.bind(e.arena, method, base);
-        if (base != .object and base != .library) return e.fail(name_token, "{s} has no field or method '{s}'", .{ base.kindName(), name });
+        if (base != .object and base != .module) return e.fail(name_token, "{s} has no field or method '{s}'", .{ base.kindName(), name });
         return e.fail(name_token, "no field or member named '{s}'", .{name});
     }
 
@@ -869,7 +869,7 @@ pub fn eql(a_raw: Value, b_raw: Value) bool {
             for (x.args, b.decl_call.args) |p, q| if (!eql(p, q)) return false;
             return true;
         },
-        .library => |x| x == b.library,
+        .module => |x| x == b.module,
         .unit => |x| x == b.unit,
     };
 }
@@ -883,7 +883,7 @@ const convert = @import("convert.zig");
 
 const TestRun = struct {
     arena: std.heap.ArenaAllocator,
-    lib: Library,
+    lib: Module,
     tree: Ast,
     result: Result,
 
@@ -900,7 +900,7 @@ fn testRun(run: *TestRun, source: [:0]const u8) !void {
     const arena = run.arena.allocator();
     run.lib = try stdlib.createStdLibrary(testing.allocator);
     errdefer run.lib.deinit(testing.allocator);
-    const libraries: []const Library.Named = &.{.{ .name = "std", .library = &run.lib }};
+    const libraries: []const Module.Named = &.{.{ .name = "std", .module = &run.lib }};
 
     run.tree = try Ast.parse(arena, source);
     try testing.expectEqual(@as(usize, 0), run.tree.errors.len);
@@ -1035,14 +1035,14 @@ test "libraries with their own value" {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
 
-    var host: Library = .{};
+    var host: Module = .{};
     defer host.deinit(gpa);
-    const os = try host.addNamespace(gpa, "os", "");
+    const os = try host.addModule(gpa, "os", "");
     os.value = .{ .string = "linux" };
     try os.put(gpa, "theme", .{ .string = "dark" }, "");
-    const cfg = try host.addNamespace(gpa, "cfg", "");
+    const cfg = try host.addModule(gpa, "cfg", "");
     cfg.value = .{ .object = &.{.{ .name = "x", .value = .{ .int = 1 } }} };
-    const libraries: []const Library.Named = &.{.{ .name = "host", .library = &host }};
+    const libraries: []const Module.Named = &.{.{ .name = "host", .module = &host }};
 
     var tree = try Ast.parse(arena.allocator(),
         \\use host

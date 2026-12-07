@@ -24,7 +24,7 @@ const Ast = @import("Ast.zig");
 const Node = Ast.Node;
 const Sema = @import("Sema.zig");
 const Eval = @import("Eval.zig");
-const Library = @import("Library.zig");
+const Module = @import("Module.zig");
 const schema = @import("schema.zig");
 const libfile = @import("libfile.zig");
 const stdlib = @import("stdlib.zig");
@@ -55,7 +55,7 @@ pub const DiskFiles = struct {
 pub const Options = struct {
     /// Libraries the program provides to documents, e.g. `std`. They win
     /// over configured libraries of the same name.
-    libraries: []const Library.Named = &.{},
+    libraries: []const Module.Named = &.{},
     /// A schema set by the program. The document's schema has no effect then.
     schema: ?*const Type = null,
     /// Don't use the document's schema, even without `schema` (e.g. because
@@ -87,7 +87,7 @@ pub const Analysis = struct {
     /// The schema in effect: the program's or the document's.
     schema: ?*const Type,
     /// The libraries the document was resolved with.
-    libraries: []const Library.Named,
+    libraries: []const Module.Named,
     /// The files the configuration names (normalized paths, also files that
     /// couldn't be read). Editors re-analyze the document when one changes.
     dependencies: []const []const u8,
@@ -114,7 +114,7 @@ pub fn analyze(arena: Allocator, source: [:0]const u8, options_in: Options) Allo
     const options = options_in;
     // Builtins a schema or library file uses come last: the program's and
     // the configured libraries win.
-    const builtins: []const Library.Named = if (options.builtins_by_use) try builtinsFor(arena, tree) else &.{};
+    const builtins: []const Module.Named = if (options.builtins_by_use) try builtinsFor(arena, tree) else &.{};
 
     // 1. The configuration, with the program's libraries.
     var sema = try arena.create(Sema);
@@ -163,9 +163,9 @@ pub fn analyze(arena: Allocator, source: [:0]const u8, options_in: Options) Allo
 }
 
 /// `first`, then the libraries of `second` whose names `first` doesn't have.
-fn merge(arena: Allocator, first: []const Library.Named, second: []const Library.Named) Allocator.Error![]const Library.Named {
+fn merge(arena: Allocator, first: []const Module.Named, second: []const Module.Named) Allocator.Error![]const Module.Named {
     if (second.len == 0) return first;
-    var all: std.ArrayList(Library.Named) = .empty;
+    var all: std.ArrayList(Module.Named) = .empty;
     try all.appendSlice(arena, first);
     outer: for (second) |lib| {
         for (first) |taken| if (std.mem.eql(u8, taken.name, lib.name)) continue :outer;
@@ -175,7 +175,7 @@ fn merge(arena: Allocator, first: []const Library.Named, second: []const Library
 }
 
 /// `types` (and `lib`) if the file uses them.
-fn builtinsFor(arena: Allocator, tree: *const Ast) Allocator.Error![]const Library.Named {
+fn builtinsFor(arena: Allocator, tree: *const Ast) Allocator.Error![]const Module.Named {
     var uses_types = false;
     var uses_lib = false;
     for (tree.rootItems()) |item| {
@@ -186,15 +186,15 @@ fn builtinsFor(arena: Allocator, tree: *const Ast) Allocator.Error![]const Libra
     }
     if (!uses_types and !uses_lib) return &.{};
 
-    var libraries: std.ArrayList(Library.Named) = .empty;
+    var libraries: std.ArrayList(Module.Named) = .empty;
     // A library file sees `types` too.
-    const types_lib = try arena.create(Library);
+    const types_lib = try arena.create(Module);
     types_lib.* = try schema.createTypesLibrary(arena);
-    try libraries.append(arena, .{ .name = "types", .library = types_lib });
+    try libraries.append(arena, .{ .name = "types", .module = types_lib });
     if (uses_lib) {
-        const lib_lib = try arena.create(Library);
+        const lib_lib = try arena.create(Module);
         lib_lib.* = try libfile.createLibLibrary(arena);
-        try libraries.append(arena, .{ .name = "lib", .library = lib_lib });
+        try libraries.append(arena, .{ .name = "lib", .module = lib_lib });
     }
     return libraries.items;
 }
@@ -220,11 +220,11 @@ const Config = struct {
     tree: *const Ast,
     options: Options,
     schema: ?*const Type = null,
-    libraries: std.ArrayList(Library.Named) = .empty,
+    libraries: std.ArrayList(Module.Named) = .empty,
     errors: std.ArrayList(Message) = .empty,
     dependencies: std.ArrayList([]const u8) = .empty,
     /// `types` and `lib` for schema and library files, created on first use.
-    builtins: ?struct { types: *Library, lib: *Library } = null,
+    builtins: ?struct { types: *Module, lib: *Module } = null,
 
     fn fail(c: *Config, token: Ast.TokenIndex, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
         try c.errors.append(c.arena, .{ .token = token, .text = try std.fmt.allocPrint(c.arena, fmt, args) });
@@ -251,7 +251,7 @@ const Config = struct {
                 for (f.value.object) |library| {
                     const lib_token = if (libraries_object) |o| fieldToken(c.tree, o, library.name) orelse token else token;
                     const loaded = try c.loadLibrary(lib_token, library.value.decl_call.args[0].string) orelse continue;
-                    try c.libraries.append(c.arena, .{ .name = library.name, .library = loaded });
+                    try c.libraries.append(c.arena, .{ .name = library.name, .module = loaded });
                 }
             }
         }
@@ -273,16 +273,16 @@ const Config = struct {
 
     fn builtinLibraries(c: *Config) Allocator.Error!@FieldType(Config, "builtins") {
         if (c.builtins == null) {
-            const types_lib = try c.arena.create(Library);
+            const types_lib = try c.arena.create(Module);
             types_lib.* = try schema.createTypesLibrary(c.arena);
-            const lib_lib = try c.arena.create(Library);
+            const lib_lib = try c.arena.create(Module);
             lib_lib.* = try libfile.createLibLibrary(c.arena);
             c.builtins = .{ .types = types_lib, .lib = lib_lib };
         }
         return c.builtins;
     }
 
-    fn findStd(c: *const Config) ?Library.Named {
+    fn findStd(c: *const Config) ?Module.Named {
         for (c.options.libraries) |lib| if (std.mem.eql(u8, lib.name, "std")) return lib;
         return null;
     }
@@ -290,9 +290,9 @@ const Config = struct {
     fn loadSchema(c: *Config, token: Ast.TokenIndex, path: []const u8) Allocator.Error!?*const Type {
         const full, const source = try c.readFile(token, path) orelse return null;
         const builtins = (try c.builtinLibraries()).?;
-        var libraries: std.ArrayList(Library.Named) = .empty;
+        var libraries: std.ArrayList(Module.Named) = .empty;
         if (c.findStd()) |std_lib| try libraries.append(c.arena, std_lib);
-        try libraries.append(c.arena, .{ .name = "types", .library = builtins.types });
+        try libraries.append(c.arena, .{ .name = "types", .module = builtins.types });
         var message: []const u8 = "";
         return schema.load(c.arena, source, full, libraries.items, &message) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -303,13 +303,13 @@ const Config = struct {
         };
     }
 
-    fn loadLibrary(c: *Config, token: Ast.TokenIndex, path: []const u8) Allocator.Error!?*Library {
+    fn loadLibrary(c: *Config, token: Ast.TokenIndex, path: []const u8) Allocator.Error!?*Module {
         const full, const source = try c.readFile(token, path) orelse return null;
         const builtins = (try c.builtinLibraries()).?;
-        var libraries: std.ArrayList(Library.Named) = .empty;
+        var libraries: std.ArrayList(Module.Named) = .empty;
         if (c.findStd()) |std_lib| try libraries.append(c.arena, std_lib);
-        try libraries.append(c.arena, .{ .name = "types", .library = builtins.types });
-        try libraries.append(c.arena, .{ .name = "lib", .library = builtins.lib });
+        try libraries.append(c.arena, .{ .name = "types", .module = builtins.types });
+        try libraries.append(c.arena, .{ .name = "lib", .module = builtins.lib });
         // Libraries loaded before this one can be used by it.
         try libraries.appendSlice(c.arena, c.libraries.items);
         var message: []const u8 = "";
@@ -386,7 +386,7 @@ test "a document configures its schema and libraries" {
         \\name: "x$tools.answer"
     ;
     const options: Options = .{
-        .libraries = &.{.{ .name = "std", .library = &std_lib }},
+        .libraries = &.{.{ .name = "std", .module = &std_lib }},
         .files = memory.files(),
         .base_dir = "dir",
     };
@@ -399,7 +399,7 @@ test "a document configures its schema and libraries" {
     var message: []const u8 = "";
     var types_lib = try schema.createTypesLibrary(testing.allocator);
     defer types_lib.deinit(testing.allocator);
-    const own = try schema.load(a, "use types\nname: types.int", "own.sdn", &.{.{ .name = "types", .library = &types_lib }}, &message);
+    const own = try schema.load(a, "use types\nname: types.int", "own.sdn", &.{.{ .name = "types", .module = &types_lib }}, &message);
     var overridden = options;
     overridden.schema = own;
     const with_own = try analyze(a, source, overridden);
@@ -419,7 +419,7 @@ test "schema and library files are recognized by what they use" {
     defer arena.deinit();
     var std_lib = try stdlib.createStdLibrary(testing.allocator);
     defer std_lib.deinit(testing.allocator);
-    const options: Options = .{ .libraries = &.{.{ .name = "std", .library = &std_lib }}, .builtins_by_use = true };
+    const options: Options = .{ .libraries = &.{.{ .name = "std", .module = &std_lib }}, .builtins_by_use = true };
     const library_file = try analyze(arena.allocator(), "use lib\nuse types\nf: lib.function{ returns: types.int }", options);
     try testing.expect(!library_file.hasErrors());
     const schema_file = try analyze(arena.allocator(), "use types\nname: types.string", options);
@@ -434,7 +434,7 @@ test "configured libraries win over recognized builtins" {
     const memory: MemoryFiles = .{ .entries = &.{.{ "./mine.sdn", "use lib\nanswer: 42" }} };
     // `use lib` means the configured library here, not the builtin one.
     const result = try analyze(arena.allocator(), "use std.config{ libraries: { lib: .file(\"mine.sdn\") } }\nuse lib\nx: lib.answer", .{
-        .libraries = &.{.{ .name = "std", .library = &std_lib }},
+        .libraries = &.{.{ .name = "std", .module = &std_lib }},
         .files = memory.files(),
         .builtins_by_use = true,
     });
@@ -447,7 +447,7 @@ test "documents don't see types and lib" {
     defer arena.deinit();
     var std_lib = try stdlib.createStdLibrary(testing.allocator);
     defer std_lib.deinit(testing.allocator);
-    const result = try analyze(arena.allocator(), "use types\nuse lib", .{ .libraries = &.{.{ .name = "std", .library = &std_lib }} });
+    const result = try analyze(arena.allocator(), "use types\nuse lib", .{ .libraries = &.{.{ .name = "std", .module = &std_lib }} });
     try testing.expectEqual(@as(usize, 2), result.sema.errors.len);
 }
 
@@ -463,7 +463,7 @@ test "errors in configured files" {
         },
     };
     const result = try analyze(arena.allocator(), "use std.config{ schema: .file(\"bad.schema.sdn\"), libraries: { x: .file(\"missing.sdn\") } }", .{
-        .libraries = &.{.{ .name = "std", .library = &std_lib }},
+        .libraries = &.{.{ .name = "std", .module = &std_lib }},
         .files = memory.files(),
     });
     try testing.expectEqual(@as(usize, 2), result.config_errors.len);
@@ -481,7 +481,7 @@ test "the showcase file with its config, library and schema" {
         .{ "./test_lib.sdn", @embedFile("test_lib.sdn") },
     } };
     const result = try analyze(arena.allocator(), @embedFile("test.sdn"), .{
-        .libraries = &.{.{ .name = "std", .library = &std_lib }},
+        .libraries = &.{.{ .name = "std", .module = &std_lib }},
         .files = memory.files(),
     });
     const tree = result.tree;

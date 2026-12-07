@@ -123,7 +123,7 @@ fn skipReason(format: Format, value: Value) ?[]const u8 {
         .decl_call => "a decl literal call needs a target type (use sdn.eval)",
         .type, .field_type => "a type cannot be converted",
         .unknown => unreachable,
-        .library => "a library without its own value cannot be converted",
+        .module => "a library without its own value cannot be converted",
         .float => |f| if (std.math.isFinite(f) or format == .zon) null else switch (format) {
             .json => "JSON has no infinity or NaN",
             else => "SDN has no infinity or NaN",
@@ -220,7 +220,7 @@ const Out = struct {
             },
             .list => |items| try out.writeList(items, depth),
             .object => |fields| try out.writeObject(fields, depth),
-            .function, .library, .unit, .decl_call, .type, .field_type, .unknown => unreachable,
+            .function, .module, .unit, .decl_call, .type, .field_type, .unknown => unreachable,
         }
     }
 
@@ -466,7 +466,7 @@ fn fromZoir(zoir: *const std.zig.Zoir, index: std.zig.Zoir.Node.Index, report: *
 // Tests
 
 const testing = std.testing;
-const Library = @import("Library.zig");
+const Module = @import("Module.zig");
 
 fn expectWrite(format: Format, value: Value, expected: []const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -572,14 +572,14 @@ test "values that can't be converted are left out" {
     defer out.deinit();
     var report: Report = .{ .arena = arena.allocator() };
 
-    const empty_lib: Library = .{};
-    const named_lib: Library = .{ .value = .{ .string = "linux" } };
+    const empty_lib: Module = .{};
+    const named_lib: Module = .{ .value = .{ .string = "linux" } };
     const value: Value = .{ .object = &.{
         .{ .name = "a", .value = .{ .int = 1 } },
         .{ .name = "u", .value = .{ .unit = &pt } },
         .{ .name = "nested", .value = .{ .object = &.{
-            .{ .name = "lib", .value = .{ .library = &empty_lib } },
-            .{ .name = "os", .value = .{ .library = &named_lib } },
+            .{ .name = "lib", .value = .{ .module = &empty_lib } },
+            .{ .name = "os", .value = .{ .module = &named_lib } },
         } } },
         .{ .name = "list", .value = .{ .list = &.{ .{ .int = 1 }, .{ .unit = &pt } } } },
         .{ .name = "q\"uote", .value = .{ .int = 2 } },

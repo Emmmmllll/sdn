@@ -20,10 +20,10 @@ const Server = @This();
 gpa: Allocator,
 io: std.Io,
 transport: *lsp.Transport,
-libraries: []const sdn.Library.Named,
+libraries: []const sdn.Module.Named,
 schema: ?*const sdn.Type,
 /// `types` and `lib`, for generating their library files.
-builtins: struct { types: sdn.Library, lib: sdn.Library },
+builtins: struct { types: sdn.Module, lib: sdn.Module },
 /// Open documents by URI. Keys and documents are owned.
 documents: std.StringArrayHashMapUnmanaged(*ide.Document) = .empty,
 encoding: offsets.Encoding = .@"utf-16",
@@ -32,7 +32,7 @@ can_watch_files: bool = false,
 
 pub const Options = struct {
     /// Libraries documents can `use`. Must outlive the server.
-    libraries: []const sdn.Library.Named = &.{},
+    libraries: []const sdn.Module.Named = &.{},
     /// A schema for all documents. Their own schemas have no effect then.
     schema: ?*const sdn.Type = null,
 };
@@ -372,7 +372,7 @@ pub const library_scheme = "sdn-lib:///";
 /// The command editors run to get the text of a `sdn-lib:///` URI.
 pub const library_source_command = "sdn.librarySource";
 
-fn libraryRange(l: sdn.Library.Location) types.Range {
+fn libraryRange(l: sdn.Module.Location) types.Range {
     // Columns are in bytes; library names are almost always ASCII.
     return .{ .start = .{ .line = l.line, .character = l.column }, .end = .{ .line = l.line, .character = l.end_column } };
 }
@@ -391,7 +391,7 @@ fn fileUri(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
 /// builtins of schema and library files.
 fn generateLibrary(server: *Server, arena: Allocator, name: []const u8) !?sdn.libgen.Result {
     const lib = for (server.libraries) |named| {
-        if (std.mem.eql(u8, named.name, name)) break named.library;
+        if (std.mem.eql(u8, named.name, name)) break named.module;
     } else if (std.mem.eql(u8, name, "types"))
         &server.builtins.types
     else if (std.mem.eql(u8, name, "lib"))

@@ -23,7 +23,7 @@ const Allocator = std.mem.Allocator;
 const Ast = @import("Ast.zig");
 const Sema = @import("Sema.zig");
 const Eval = @import("Eval.zig");
-const Library = @import("Library.zig");
+const Module = @import("Module.zig");
 const value_types = @import("Value.zig");
 const Value = value_types.Value;
 const Type = value_types.Type;
@@ -34,8 +34,8 @@ const Error = value_types.Error;
 // ---------------------------------------------------------------------------
 // The `types` library
 
-pub fn createTypesLibrary(gpa: Allocator) Allocator.Error!Library {
-    var lib: Library = .{ .doc = "Types for schemas and library files." };
+pub fn createTypesLibrary(gpa: Allocator) Allocator.Error!Module {
+    var lib: Module = .{ .doc = "Types for schemas and library files." };
     errdefer lib.deinit(gpa);
     try lib.put(gpa, "any", .{ .type = &.any }, "Any value.");
     try lib.put(gpa, "bool", .{ .type = &.bool }, "`true` or `false`.");
@@ -329,7 +329,7 @@ pub fn load(
     arena: Allocator,
     source: [:0]const u8,
     name: []const u8,
-    libraries: []const Library.Named,
+    libraries: []const Module.Named,
     message: *[]const u8,
 ) (Allocator.Error || error{InvalidSchema})!*const Type {
     const tree = try arena.create(Ast);
@@ -564,17 +564,17 @@ const stdlib = @import("stdlib.zig");
 
 const TestEnv = struct {
     arena: std.heap.ArenaAllocator,
-    std_lib: Library,
-    types_lib: Library,
-    libraries: []const Library.Named,
+    std_lib: Module,
+    types_lib: Module,
+    libraries: []const Module.Named,
 
     fn init(env: *TestEnv) !void {
         env.arena = .init(testing.allocator);
         env.std_lib = try stdlib.createStdLibrary(testing.allocator);
         env.types_lib = try createTypesLibrary(testing.allocator);
-        env.libraries = try env.arena.allocator().dupe(Library.Named, &.{
-            .{ .name = "std", .library = &env.std_lib },
-            .{ .name = "types", .library = &env.types_lib },
+        env.libraries = try env.arena.allocator().dupe(Module.Named, &.{
+            .{ .name = "std", .module = &env.std_lib },
+            .{ .name = "types", .module = &env.types_lib },
         });
     }
 

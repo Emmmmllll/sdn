@@ -15,7 +15,7 @@ const Writer = std.Io.Writer;
 const Ast = @import("Ast.zig");
 const Node = Ast.Node;
 const TokenIndex = Ast.TokenIndex;
-const Library = @import("Library.zig");
+const Module = @import("Module.zig");
 const methods = @import("methods.zig");
 
 const Sema = @This();
@@ -34,10 +34,10 @@ pub const Target = union(enum) {
     /// A `use` node.
     use: Node.Index,
     /// A member of a library, e.g. `pow` in `std.math.pow`.
-    member: *const Library.Member,
+    member: *const Module.Member,
     /// A library named directly, e.g. `std` in `x: use std.os` without a
     /// `use std` binding.
-    library: *const Library,
+    module: *const Module,
     /// A `lambda_param` node: a parameter of an enclosing lambda.
     param: Node.Index,
 };
@@ -64,7 +64,7 @@ pub const Error = struct {
 
 pub const Options = struct {
     /// Libraries documents can import with `use name`.
-    libraries: []const Library.Named = &.{},
+    libraries: []const Module.Named = &.{},
 };
 
 pub fn analyze(gpa: Allocator, tree: *const Ast, options: Options) Allocator.Error!Sema {
@@ -149,9 +149,9 @@ const Static = union(enum) {
     dynamic,
     /// An object literal node.
     object: Node.Index,
-    library: *const Library,
+    module: *const Module,
     /// A library member that isn't a library (function, unit, constant).
-    member: *const Library.Member,
+    member: *const Module.Member,
     /// A literal: the kind name for messages, and which methods it has.
     value: struct { kind: []const u8, methods: ?methods.Receiver = null },
 };
@@ -171,7 +171,7 @@ const Scope = struct {
 const Analyzer = struct {
     gpa: Allocator,
     tree: *const Ast,
-    libraries: []const Library.Named,
+    libraries: []const Module.Named,
     targets: []Target,
     resolve_state: []State,
     /// Memoized static values of `field` and `use` nodes.
@@ -306,9 +306,9 @@ const Analyzer = struct {
         return null;
     }
 
-    fn findLibrary(a: *const Analyzer, name: []const u8) ?*const Library {
+    fn findLibrary(a: *const Analyzer, name: []const u8) ?*const Module {
         for (a.libraries) |lib| {
-            if (std.mem.eql(u8, lib.name, name)) return lib.library;
+            if (std.mem.eql(u8, lib.name, name)) return lib.module;
         }
         return null;
     }
@@ -344,7 +344,7 @@ const Analyzer = struct {
                 }
                 if (a.lookup(name, a.container_of[node])) |target| return target;
                 if (a.library_fallback.isSet(node)) {
-                    if (a.findLibrary(name)) |lib| return .{ .library = lib };
+                    if (a.findLibrary(name)) |lib| return .{ .module = lib };
                 }
                 try a.fail(.unknown_name, main_token);
                 return .none;
@@ -382,7 +382,7 @@ const Analyzer = struct {
                 try a.fail(.unknown_member, name_token);
                 return .none;
             },
-            .library => |lib| {
+            .module => |lib| {
                 if (lib.get(name)) |member| return .{ .member = member };
                 // It may be a field of the library's own value.
                 if (lib.value != null) return .none;
@@ -426,8 +426,8 @@ const Analyzer = struct {
         return switch (target) {
             .none, .param => .dynamic,
             .field, .use => |decl| a.staticOfDecl(decl),
-            .member => |m| if (m.value == .library) .{ .library = m.value.library } else .{ .member = m },
-            .library => |lib| .{ .library = lib },
+            .member => |m| if (m.value == .module) .{ .module = m.value.module } else .{ .member = m },
+            .module => |lib| .{ .module = lib },
         };
     }
 
@@ -444,7 +444,7 @@ const Analyzer = struct {
         const static: Static = if (value != 0) try a.staticOfExpr(value) else blk: {
             // `use name` imports a library.
             const name_token = a.mainToken(decl) + 1;
-            if (a.findLibrary(a.nameOf(name_token))) |lib| break :blk .{ .library = lib };
+            if (a.findLibrary(a.nameOf(name_token))) |lib| break :blk .{ .module = lib };
             try a.fail(.unknown_library, name_token);
             break :blk .dynamic;
         };
@@ -462,7 +462,7 @@ const stdlib = @import("stdlib.zig");
 const TestResult = struct {
     tree: Ast,
     sema: Sema,
-    lib: Library,
+    lib: Module,
 
     fn deinit(r: *TestResult) void {
         r.sema.deinit(testing.allocator);
@@ -480,7 +480,7 @@ fn testAnalyze(result: *TestResult, source: [:0]const u8) !void {
     result.tree = try Ast.parse(gpa, source);
     errdefer result.tree.deinit(gpa);
     try testing.expectEqual(@as(usize, 0), result.tree.errors.len);
-    result.sema = try analyze(gpa, &result.tree, .{ .libraries = &.{.{ .name = "std", .library = &result.lib }} });
+    result.sema = try analyze(gpa, &result.tree, .{ .libraries = &.{.{ .name = "std", .module = &result.lib }} });
 }
 
 fn testErrors(source: [:0]const u8, expected: []const Error.Tag) !void {
@@ -511,7 +511,7 @@ fn testTarget(source: [:0]const u8, expected: []const u8) !void {
         .field => |f| r.tree.tokenSlice(main_tokens[f]),
         .use => |u| r.tree.tokenSlice(main_tokens[u] + 1),
         .member => |m| m.doc,
-        .library => |l| l.doc,
+        .module => |l| l.doc,
         .param => |p| r.tree.tokenSlice(main_tokens[p]),
         .none => "<none>",
     };
@@ -608,6 +608,6 @@ test "every prefix of the showcase file analyzes without crashing" {
         defer arena.deinit();
         const prefix = try arena.allocator().dupeSentinel(u8, source[0..len], 0);
         var tree = try Ast.parse(arena.allocator(), prefix);
-        _ = try analyze(arena.allocator(), &tree, .{ .libraries = &.{.{ .name = "std", .library = &lib }} });
+        _ = try analyze(arena.allocator(), &tree, .{ .libraries = &.{.{ .name = "std", .module = &lib }} });
     }
 }

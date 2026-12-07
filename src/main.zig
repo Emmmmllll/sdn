@@ -27,7 +27,7 @@ const usage =
     \\  --to sdn|json|zon     Output format (default: json for SDN, sdn otherwise)
     \\  -o <file>             Write to a file instead of stdout
     \\
-    \\Library options (check, convert, lib, lsp):
+    \\Module options (check, convert, lib, lsp):
     \\  --set <path>=<value>    Set a library member to an SDN value,
     \\                          e.g. --set std.os.theme='"dark"'
     \\  --cmd <path>=<command>  Make a library member a function that runs a
@@ -87,17 +87,17 @@ pub fn main(init: std.process.Init) !void {
     if (options.command == .lib) {
         const libraries = try buildLibraries(arena, io, options);
         // The builtins for schema and library files can be written too.
-        const types_lib = try arena.create(sdn.Library);
+        const types_lib = try arena.create(sdn.Module);
         types_lib.* = try sdn.createTypesLibrary(arena);
-        const lib_lib = try arena.create(sdn.Library);
+        const lib_lib = try arena.create(sdn.Module);
         lib_lib.* = try sdn.libfile.createLibLibrary(arena);
-        var all: std.ArrayList(sdn.Library.Named) = .empty;
+        var all: std.ArrayList(sdn.Module.Named) = .empty;
         try all.appendSlice(arena, libraries);
-        try all.appendSlice(arena, &.{ .{ .name = "types", .library = types_lib }, .{ .name = "lib", .library = lib_lib } });
+        try all.appendSlice(arena, &.{ .{ .name = "types", .module = types_lib }, .{ .name = "lib", .module = lib_lib } });
 
         const name = options.path;
         const lib = for (all.items) |named| {
-            if (std.mem.eql(u8, named.name, name)) break named.library;
+            if (std.mem.eql(u8, named.name, name)) break named.module;
         } else fatal("unknown library '{s}'", .{name});
         const result = try sdn.libgen.generate(arena, name, lib);
         if (options.output) |output| {
@@ -229,26 +229,26 @@ fn buildLibraries(
     arena: std.mem.Allocator,
     io: Io,
     options: Options,
-) ![]const sdn.Library.Named {
+) ![]const sdn.Module.Named {
     var libs: sdn.overrides.Libraries = .{};
     if (!options.no_std) {
         const std_lib = try libs.add(arena, "std", "");
         std_lib.* = try sdn.createStdLibrary(arena);
     }
     // `types` and `lib` are only for library files.
-    const types_lib = try arena.create(sdn.Library);
+    const types_lib = try arena.create(sdn.Module);
     types_lib.* = try sdn.createTypesLibrary(arena);
-    const lib_lib = try arena.create(sdn.Library);
+    const lib_lib = try arena.create(sdn.Module);
     lib_lib.* = try sdn.libfile.createLibLibrary(arena);
 
     // Library files may use the libraries loaded before them.
     for (options.lib_files.items) |file| {
         const source = Io.Dir.cwd().readFileAllocOptions(io, file.path, arena, .unlimited, .of(u8), 0) catch |err|
             fatal("cannot read library '{s}': {t}", .{ file.path, err });
-        var file_libraries: std.ArrayList(sdn.Library.Named) = .empty;
+        var file_libraries: std.ArrayList(sdn.Module.Named) = .empty;
         try file_libraries.appendSlice(arena, try libs.named(arena));
-        try file_libraries.append(arena, .{ .name = "types", .library = types_lib });
-        try file_libraries.append(arena, .{ .name = "lib", .library = lib_lib });
+        try file_libraries.append(arena, .{ .name = "types", .module = types_lib });
+        try file_libraries.append(arena, .{ .name = "lib", .module = lib_lib });
         var message: []const u8 = "";
         const loaded = sdn.libfile.load(arena, source, file.path, file_libraries.items, &message) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -282,7 +282,7 @@ fn buildLibraries(
 
 /// Libraries, schema and file access for evaluating documents.
 const Setup = struct {
-    libraries: []const sdn.Library.Named,
+    libraries: []const sdn.Module.Named,
     /// From `--schema`; the document's own schema has no effect then.
     schema: ?*const sdn.Type,
     files: *const sdn.analysis.DiskFiles,
@@ -298,11 +298,11 @@ fn buildSetup(arena: std.mem.Allocator, io: Io, options: Options) !Setup {
         const source = Io.Dir.cwd().readFileAllocOptions(io, path, arena, .unlimited, .of(u8), 0) catch |err|
             fatal("cannot read schema '{s}': {t}", .{ path, err });
         // Schemas see `std` and `types`.
-        var schema_libraries: std.ArrayList(sdn.Library.Named) = .empty;
+        var schema_libraries: std.ArrayList(sdn.Module.Named) = .empty;
         for (libraries) |lib| if (std.mem.eql(u8, lib.name, "std")) try schema_libraries.append(arena, lib);
-        const types_lib = try arena.create(sdn.Library);
+        const types_lib = try arena.create(sdn.Module);
         types_lib.* = try sdn.createTypesLibrary(arena);
-        try schema_libraries.append(arena, .{ .name = "types", .library = types_lib });
+        try schema_libraries.append(arena, .{ .name = "types", .module = types_lib });
         var message: []const u8 = "";
         schema = sdn.schema.load(arena, source, path, schema_libraries.items, &message) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,

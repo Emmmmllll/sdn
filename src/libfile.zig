@@ -12,9 +12,9 @@
 //!     units{
 //!       pt: lib.unit{ dimension: "length", factor: 0.000352778 },
 //!     }
-//!     os: lib.namespace{ value: "linux", members{ theme: "dark" } }
+//!     os: lib.module{ value: "linux", members{ theme: "dark" } }
 //!
-//! Objects become namespaces (nested libraries), other values constants.
+//! Objects become nested modules, other values constants.
 //! A function's doc is its `doc` option or else the field's `///` comment.
 //!
 //! `is` is what a declared function does: a lambda (or another function
@@ -28,7 +28,7 @@ const Allocator = std.mem.Allocator;
 const Ast = @import("Ast.zig");
 const Sema = @import("Sema.zig");
 const Eval = @import("Eval.zig");
-const Library = @import("Library.zig");
+const Module = @import("Module.zig");
 const schema = @import("schema.zig");
 const convert = @import("convert.zig");
 const overrides = @import("overrides.zig");
@@ -40,16 +40,16 @@ const Function = value_types.Function;
 const Context = value_types.Context;
 const Error = value_types.Error;
 
-/// The `lib` library: `lib.function`, `lib.unit`, `lib.namespace`.
-pub fn createLibLibrary(gpa: Allocator) Allocator.Error!Library {
-    var lib: Library = .{ .doc = "Declares the members of a library file." };
+/// The `lib` library: `lib.function`, `lib.unit`, `lib.module`.
+pub fn createLibLibrary(gpa: Allocator) Allocator.Error!Module {
+    var lib: Module = .{ .doc = "Declares the members of a library file." };
     errdefer lib.deinit(gpa);
     try lib.put(gpa, "function", .{ .function = &function_fn },
         \\`function{ params: [T, ...], returns: T, doc: "...", is: [x, ...] => ... }` declares a function.
         \\`is` is a lambda; without it, results are only known when the program runs.
     );
     try lib.put(gpa, "unit", .{ .function = &unit_fn }, "`unit{ dimension: \"length\", factor: 0.001 }` declares a unit; `factor` is in base units.");
-    try lib.put(gpa, "namespace", .{ .function = &namespace_fn }, "`namespace{ value: v, members{ ... } }`: a namespace that is also a value.");
+    try lib.put(gpa, "module", .{ .function = &module_fn }, "`module{ value: v, members{ ... } }`: a module that is also a value.");
     return lib;
 }
 
@@ -64,9 +64,9 @@ const unit_fn: Function = .{
     .params = &.{&unit_options},
     .returns = &.any,
 };
-const namespace_fn: Function = .{
-    .call = makeNamespace,
-    .params = &.{&namespace_options},
+const module_fn: Function = .{
+    .call = makeModule,
+    .params = &.{&module_options},
     .returns = &.any,
 };
 
@@ -91,8 +91,8 @@ const unit_options: Type = .{ .kind = .{ .@"struct" = &.{
     .{ .name = "factor", .type = &optional_float, .doc = "How many base units one of this unit is (for length: meters). Without it, the unit doesn't convert." },
     .{ .name = "name", .type = &optional_string, .doc = "The unit's name. Default: the field name." },
 } } };
-const namespace_options: Type = .{ .kind = .{ .@"struct" = &.{
-    .{ .name = "value", .type = &optional_any, .doc = "The namespace's own value, used where the namespace is used as a value." },
+const module_options: Type = .{ .kind = .{ .@"struct" = &.{
+    .{ .name = "value", .type = &optional_any, .doc = "The module's own value, used where the module is used as a value." },
     .{ .name = "members", .type = &optional_any, .doc = "The members, like the fields of a library file." },
 } } };
 
@@ -189,7 +189,7 @@ fn checkValue(ctx: *Context, value: Value, t: *const Type, what: []const u8, ind
 }
 
 // ---------------------------------------------------------------------------
-// Units and namespaces
+// Units and modules
 
 fn makeUnit(ctx: *Context, args: []const Value) Error!Value {
     const arg = try ctx.expectSingleArg(struct {
@@ -207,22 +207,22 @@ fn makeUnit(ctx: *Context, args: []const Value) Error!Value {
     return .{ .unit = unit };
 }
 
-fn makeNamespace(ctx: *Context, args: []const Value) Error!Value {
+fn makeModule(ctx: *Context, args: []const Value) Error!Value {
     const arg = try ctx.expectSingleArg(struct {
         value: ?Value = null,
         members: []const Value.Field = &.{},
     }, args);
-    return .{ .library = try toLibrary(ctx.arena, arg.members, arg.value, "") };
+    return .{ .module = try toLibrary(ctx.arena, arg.members, arg.value, "") };
 }
 
 /// Builds a library from the fields of an evaluated object. Everything is
 /// allocated in `arena`.
-pub fn toLibrary(arena: Allocator, fields: []const Value.Field, own: ?Value, doc: []const u8) Allocator.Error!*Library {
-    const lib = try arena.create(Library);
+pub fn toLibrary(arena: Allocator, fields: []const Value.Field, own: ?Value, doc: []const u8) Allocator.Error!*Module {
+    const lib = try arena.create(Module);
     lib.* = .{ .value = own, .doc = doc };
     for (fields) |f| {
         const member: Value = switch (f.value) {
-            .object => |nested| .{ .library = try toLibrary(arena, nested, null, f.doc) },
+            .object => |nested| .{ .module = try toLibrary(arena, nested, null, f.doc) },
             .unit => |unit| blk: {
                 // Units declared with `lib.unit` get the field's name.
                 if (unit.name.len == 0) @constCast(unit).name = f.name;
@@ -237,7 +237,7 @@ pub fn toLibrary(arena: Allocator, fields: []const Value.Field, own: ?Value, doc
 }
 
 /// Records where each member is declared, for go to definition.
-fn annotate(tree: *const Ast, lib: *Library, items: []const Ast.Node.Index, path: []const u8) void {
+fn annotate(tree: *const Ast, lib: *Module, items: []const Ast.Node.Index, path: []const u8) void {
     lib.source_path = path;
     const tags = tree.nodes.items(.tag);
     const datas = tree.nodes.items(.data);
@@ -250,9 +250,9 @@ fn annotate(tree: *const Ast, lib: *Library, items: []const Ast.Node.Index, path
         const length: u32 = @intCast(tree.tokenSlice(token).len);
         member.location = .{ .line = loc.line, .column = loc.column, .end_column = loc.column + length };
 
-        // Nested namespaces: a plain object, or `lib.namespace{ members{ ... } }`.
-        if (member.value != .library) continue;
-        const nested: *Library = @constCast(member.value.library);
+        // Nested modules: a plain object, or `lib.module{ members{ ... } }`.
+        if (member.value != .module) continue;
+        const nested: *Module = @constCast(member.value.module);
         var value = datas[item].lhs;
         if (tags[value] == .call_object) {
             const options = datas[value].rhs;
@@ -273,9 +273,9 @@ pub fn load(
     arena: Allocator,
     source: [:0]const u8,
     name: []const u8,
-    libraries: []const Library.Named,
+    libraries: []const Module.Named,
     message: *[]const u8,
-) (Allocator.Error || error{InvalidLibrary})!*Library {
+) (Allocator.Error || error{InvalidLibrary})!*Module {
     const tree = try arena.create(Ast);
     tree.* = try Ast.parse(arena, source);
     if (tree.errors.len != 0) {
@@ -324,9 +324,9 @@ const stdlib = @import("stdlib.zig");
 
 const TestEnv = struct {
     arena: std.heap.ArenaAllocator,
-    std_lib: Library,
-    types_lib: Library,
-    lib_lib: Library,
+    std_lib: Module,
+    types_lib: Module,
+    lib_lib: Module,
 
     fn init(env: *TestEnv) !void {
         env.arena = .init(testing.allocator);
@@ -342,18 +342,18 @@ const TestEnv = struct {
         env.arena.deinit();
     }
 
-    fn libraries(env: *TestEnv, extra: []const Library.Named) ![]const Library.Named {
-        var list: std.ArrayList(Library.Named) = .empty;
+    fn libraries(env: *TestEnv, extra: []const Module.Named) ![]const Module.Named {
+        var list: std.ArrayList(Module.Named) = .empty;
         try list.appendSlice(env.arena.allocator(), &.{
-            .{ .name = "std", .library = &env.std_lib },
-            .{ .name = "types", .library = &env.types_lib },
-            .{ .name = "lib", .library = &env.lib_lib },
+            .{ .name = "std", .module = &env.std_lib },
+            .{ .name = "types", .module = &env.types_lib },
+            .{ .name = "lib", .module = &env.lib_lib },
         });
         try list.appendSlice(env.arena.allocator(), extra);
         return list.items;
     }
 
-    fn loadLibrary(env: *TestEnv, source: [:0]const u8) !*Library {
+    fn loadLibrary(env: *TestEnv, source: [:0]const u8) !*Module {
         var message: []const u8 = "";
         return load(env.arena.allocator(), source, "tools.sdn", try env.libraries(&.{}), &message) catch |err| {
             std.debug.print("{s}\n", .{message});
@@ -362,9 +362,9 @@ const TestEnv = struct {
     }
 
     /// Evaluates a document that uses the library as `tools`.
-    fn run(env: *TestEnv, tools: *Library, source: [:0]const u8) !Eval.Result {
+    fn run(env: *TestEnv, tools: *Module, source: [:0]const u8) !Eval.Result {
         const a = env.arena.allocator();
-        const libs = try env.libraries(&.{.{ .name = "tools", .library = tools }});
+        const libs = try env.libraries(&.{.{ .name = "tools", .module = tools }});
         const tree = try a.create(Ast);
         tree.* = try Ast.parse(a, source);
         const sema = try a.create(Sema);
@@ -390,7 +390,7 @@ const tools_source =
     \\  pt: lib.unit{ dimension: "length", factor: 0.0254 / 72 },
     \\  cm: lib.unit{ dimension: "length", factor: 0.01 },
     \\}
-    \\os: lib.namespace{ value: "linux", members{ theme: "dark" } }
+    \\os: lib.module{ value: "linux", members{ theme: "dark" } }
 ;
 
 test "load a library file" {
@@ -401,8 +401,8 @@ test "load a library file" {
     try testing.expectEqualStrings("Tools for tests.", tools.doc);
     try testing.expectEqualStrings("Greets someone.", tools.get("greet").?.doc);
     try testing.expectEqualStrings("Only the program implements this.", tools.get("hash").?.doc);
-    try testing.expectEqualStrings("pt", tools.get("units").?.value.library.get("pt").?.value.unit.name);
-    try testing.expectEqualStrings("linux", tools.get("os").?.value.library.value.?.string);
+    try testing.expectEqualStrings("pt", tools.get("units").?.value.module.get("pt").?.value.unit.name);
+    try testing.expectEqualStrings("linux", tools.get("os").?.value.module.value.?.string);
 
     const result = try env.run(tools,
         \\use tools

@@ -128,7 +128,7 @@ src/
   render.zig      formatter (Ast + tokens + source -> canonical text), `sdn fmt`
   Sema.zig        name resolution: scopes, `use`, paths, units -> targets + errors
   Value.zig       runtime values, units, native function interface
-  Library.zig     editable namespaces of functions/constants/units/libraries
+  Module.zig      editable modules of functions/constants/units/nested modules
   stdlib.zig      default `std` (math, units, config); `createStdLibrary(gpa)`
   Eval.zig        lazy evaluation into a `Value` tree, cycle detection
   convert.zig     Value -> JSON/ZON/SDN text, JSON/ZON -> Value
@@ -160,7 +160,7 @@ src/
   `fmt`, `check` and the LSP.
 - Hosts register their own libraries and can edit `std` before evaluation:
   `var lib = try sdn.createStdLibrary(gpa)`, then
-  `lib.put/addFunction/addNamespace/remove`.
+  `lib.put/addFunction/addModule/remove`.
 - The language and `std` are OS-independent: no `std.os`. Hosts add OS
   functionality (environment, platform, ...) as their own libraries.
 - Native functions read their arguments with `Context.expect*`:
@@ -186,12 +186,15 @@ src/
 - Importing other files will be done by host functions, so the host decides
   whether it is allowed.
 - Integer `/` truncates, `%` is the remainder; mixed int/float gives a float.
-- A library (namespace) can have its own value (`Library.value`), e.g. a
+- Terms: a module (`Module`) holds members and nested modules; a library is
+  a top-level module under a name (`Module.Named`, `use std`). Hosts build
+  them with `put/addFunction/addModule/getModule/submodule/remove`.
+- A module can have its own value (`Module.value`), e.g. a
   host's `os` = "linux" with the member `os.theme`. Where the library is
   used as a value (operators, strings, calls, output) its own value is used.
   `os.x` looks up members first, then the fields of the own value.
   `--set os=...` sets the own value; `--set os.theme.x=...` turns
-  the value `theme` into a namespace that keeps its value.
+  the value `theme` into a module that keeps its value.
 - Libraries are only reachable through `use` (`use tools`, then `tools.git`),
   except in a `use a.b` expression.
 
@@ -269,9 +272,9 @@ greet: lib.function{ params: [types.string], returns: types.string, is: [name] =
 secret: lib.function{ params: [types.string], returns: types.string }
 pi: 3.14159
 units{ pica: lib.unit{ dimension: "length", factor: 0.0254 / 6 } }
-os: lib.namespace{ value: "linux", members{ theme: "dark" } }
+os: lib.module{ value: "linux", members{ theme: "dark" } }
 ```
-- Objects become namespaces, other values constants; `lib.unit` takes the
+- Objects become nested modules, other values constants; `lib.unit` takes the
   field name as its name.
 - `is` (optional, default null): a lambda (`is: [name] => "Hi, $name"`) or
   another function value. Arguments are checked against `params`, results
@@ -313,7 +316,7 @@ os: lib.namespace{ value: "linux", members{ theme: "dark" } }
   `null`. While the document has syntax errors, only the root `use`
   directives are evaluated (`Eval.evaluateDirectives`) so the schema stays.
 - Go to definition: document names locally; members of library files in
-  the file (`Library.source_path`, `Member.location`); members of libraries
+  the file (`Module.source_path`, `Member.location`); members of libraries
   without a file in a generated buffer `sdn-lib:///<name>.sdn`, whose text
   the client gets with `workspace/executeCommand` `sdn.librarySource`
   (Neovim: a `BufReadCmd` autocmd for `sdn-lib://*`).
