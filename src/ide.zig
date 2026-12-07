@@ -254,8 +254,7 @@ pub const Document = struct {
         const name = doc.tree.identifierName(doc.mainToken(doc.data(call).lhs) + 1);
         const init_member = unwrapOptional(expected).findInit(name) orelse return null;
         if (init_member.value != .function) return null;
-        const params = init_member.value.function.params orelse return null;
-        return if (index < params.len) params[index] else null;
+        return argType(init_member.value.function, index);
     }
 
     /// The type of parameter `index` of what `callee` names: a function's
@@ -263,10 +262,7 @@ pub const Document = struct {
     fn paramType(doc: *const Document, arena: Allocator, callee: Node.Index, index: usize) Allocator.Error!?*const Type {
         const value = doc.calleeValue(callee) orelse return null;
         switch (value) {
-            .function => |function| {
-                const params = function.params orelse return null;
-                return if (index < params.len) params[index] else null;
-            },
+            .function => |function| return argType(function, index),
             .type => |t| return if (index == 0) try schema.refineOptions(arena, t) else null,
             else => return null,
         }
@@ -640,12 +636,7 @@ pub const Document = struct {
             out.print("```sdn\n.{s}", .{name}) catch return error.OutOfMemory;
             if (init_member.value == .function) {
                 out.writeAll("(") catch return error.OutOfMemory;
-                if (init_member.value.function.params) |params| {
-                    for (params, 0..) |param, i| {
-                        if (i != 0) out.writeAll(", ") catch return error.OutOfMemory;
-                        out.writeAll(schema.describe(param)) catch return error.OutOfMemory;
-                    }
-                } else out.writeAll("…") catch return error.OutOfMemory;
+                writeParams(arena, out, init_member.value.function, false) catch return error.OutOfMemory;
                 out.writeAll(")") catch return error.OutOfMemory;
             }
             out.print("\n```\n\n{s}", .{init_member.doc}) catch return error.OutOfMemory;
@@ -864,11 +855,8 @@ pub const Document = struct {
                 out.print("```sdn\n({s}) {s}(", .{ if (is_method) "method" else "init", found.name }) catch return error.OutOfMemory;
                 if (m.value == .function) {
                     const f = m.value.function;
-                    if (f.params) |params| {
-                        // A method's first parameter is the value itself.
-                        const shown = if (is_method and params.len > 0) params[1..] else params;
-                        for (shown, 0..) |p, i| out.print("{s}{s}", .{ if (i == 0) "" else ", ", schema.describe(p) }) catch return error.OutOfMemory;
-                    } else out.writeAll("…") catch return error.OutOfMemory;
+                    // A method's first parameter is the value itself.
+                    writeParams(arena, out, f, is_method) catch return error.OutOfMemory;
                     out.writeAll(")") catch return error.OutOfMemory;
                     if (f.returns) |r| out.print(" -> {s}", .{schema.describe(r)}) catch return error.OutOfMemory;
                 } else out.writeAll(")") catch return error.OutOfMemory;
@@ -1262,13 +1250,21 @@ pub const Document = struct {
             },
             else => {},
         }
-        // Inits: `.file(`, `.default`.
-        for (unwrapOptional(t).inits) |init_member| try list.append(arena, .{
-            .label = try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ prefix, init_member.name, if (init_member.value == .function) "(" else "" }),
-            .kind = if (init_member.value == .function) .function else .constant,
-            .detail = schema.describe(unwrapOptional(t)),
-            .documentation = init_member.doc,
-        });
+        // Inits: `.file(`, `.default`; a union chosen by the value has the
+        // inits of its fields' types (and their enum literals).
+        const target = unwrapOptional(t);
+        const sources: []const Type.Field = if (target.isImplicitUnion()) target.kind.@"union" else &.{.{ .name = "", .type = target }};
+        for (sources) |source| {
+            if (target.isImplicitUnion() and source.type.kind == .@"enum") for (source.type.kind.@"enum") |n| {
+                try list.append(arena, .{ .label = try std.fmt.allocPrint(arena, "{s}{s}", .{ prefix, n }), .kind = .enum_member, .detail = schema.describe(source.type) });
+            };
+            for (source.type.inits) |init_member| try list.append(arena, .{
+                .label = try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ prefix, init_member.name, if (init_member.value == .function) "(" else "" }),
+                .kind = if (init_member.value == .function) .function else .constant,
+                .detail = schema.describe(source.type),
+                .documentation = init_member.doc,
+            });
+        }
     }
 
     fn topLevelCompletions(doc: *const Document, arena: Allocator, list: *std.ArrayList(Completion)) Allocator.Error!void {
@@ -1641,6 +1637,42 @@ fn describeValue(arena: Allocator, value: Value) Allocator.Error![]const u8 {
     return std.fmt.allocPrint(arena, "{s}{s}", .{ kind, names.items });
 }
 
+/// The type of argument `index` of a call of `function`: a parameter or,
+/// after them, `rest`.
+fn argType(function: *const @import("Value.zig").Function, index: usize) ?*const Type {
+    const params = function.params orelse &.{};
+    if (index < params.len) return params[index];
+    return function.rest;
+}
+
+/// `string, int, Source...` (`…` if not declared). `skip_first` for methods,
+/// whose first parameter is the value. With an arena, unions chosen by the
+/// value show their field types.
+fn writeParams(arena: ?Allocator, w: *std.Io.Writer, function: *const @import("Value.zig").Function, skip_first: bool) (std.Io.Writer.Error || Allocator.Error)!void {
+    // Without an arena, union descriptions fit a small buffer.
+    var buffer: [512]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+    return writeParamsWith(arena orelse fixed.allocator(), w, function, skip_first) catch |err| switch (err) {
+        error.OutOfMemory => if (arena != null) error.OutOfMemory else writeParamsWith(null, w, function, skip_first),
+        else => |e| e,
+    };
+}
+
+fn writeParamsWith(arena: ?Allocator, w: *std.Io.Writer, function: *const @import("Value.zig").Function, skip_first: bool) (std.Io.Writer.Error || Allocator.Error)!void {
+    const all = function.params orelse if (function.rest == null) return w.writeAll("…") else &.{};
+    const params = if (skip_first and all.len > 0) all[1..] else all;
+    for (params, 0..) |p, i| {
+        if (i != 0) try w.writeAll(", ");
+        try w.writeAll(if (arena) |a| try schema.describeAlloc(a, p) else schema.describe(p));
+    }
+    if (function.rest) |r| {
+        if (params.len != 0) try w.writeAll(", ");
+        const text = if (arena) |a| try schema.describeAlloc(a, r) else schema.describe(r);
+        // `(string or Source)...`
+        if (r.isImplicitUnion() and r.name.len == 0) try w.print("({s})...", .{text}) else try w.print("{s}...", .{text});
+    }
+}
+
 /// How a function is called: `name{` if it takes a single object, else `name(`.
 /// A snippet with the closing bracket and the cursor before it:
 /// `name{$0}` if it takes a single object, else `name($0)`.
@@ -1728,12 +1760,11 @@ pub fn writePreview(w: *std.Io.Writer, value: Value, depth: usize) std.Io.Writer
         .function => |f| {
             // Declared functions show their signature.
             try w.writeAll("fn(");
-            if (f.params) |params| {
-                for (params, 0..) |p, i| {
-                    if (i != 0) try w.writeAll(", ");
-                    try w.writeAll(schema.describe(p));
-                }
-            } else try w.writeAll("…");
+            // Without an arena, nothing is allocated.
+            writeParams(null, w, f, false) catch |err| switch (err) {
+                error.OutOfMemory => unreachable,
+                error.WriteFailed => return error.WriteFailed,
+            };
             try w.writeAll(")");
             if (f.returns) |r| try w.print(" -> {s}", .{schema.describe(r)});
         },
@@ -2025,7 +2056,7 @@ test "fields of builtin functions" {
     const doc = try Document.init(testing.allocator, source, options);
     defer doc.deinit();
     const inside = std.mem.indexOf(u8, source, "int, ").? + "int, ".len;
-    try testing.expectEqualStrings("params:  doc:  is:  ", try labels(a, try doc.completions(a, inside)));
+    try testing.expectEqualStrings("params:  rest:  doc:  is:  ", try labels(a, try doc.completions(a, inside)));
     // Hover shows the option's doc.
     const hover_text = (try doc.hover(a, std.mem.indexOf(u8, source, "returns").?)).?;
     try testing.expect(std.mem.indexOf(u8, hover_text, "The result type.") != null);
@@ -2151,6 +2182,13 @@ test "opaque values in the editor" {
     defer valid_doc.deinit();
     const hover = (try valid_doc.hover(a, std.mem.indexOf(u8, valid, "p:").?)).?;
     try testing.expect(std.mem.indexOf(u8, hover, "use p: Path") != null);
+    // Rest arguments of a union chosen by the value: the inits of its fields.
+    const rest_source = "use host\nc: host.cat(\"a\", )\n";
+    const rest_doc = try Document.init(testing.allocator, rest_source, options);
+    defer rest_doc.deinit();
+    try testing.expect(std.mem.indexOf(u8, try labels(a, try rest_doc.completions(a, std.mem.indexOf(u8, rest_source, ", ").? + 2)), ".file( ") != null);
+    const cat_hover = (try rest_doc.hover(a, std.mem.indexOf(u8, rest_source, "cat").?)).?;
+    try testing.expect(std.mem.indexOf(u8, cat_hover, "cat: fn((a string or Path)...) -> a string") != null);
 }
 
 test "definitions in library files" {

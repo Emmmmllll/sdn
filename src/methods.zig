@@ -68,6 +68,7 @@ pub fn bindFirst(arena: Allocator, function: *const Function, receiver: Value) A
         .call = callBoundFirst,
         .userdata = bound,
         .params = if (function.params) |params| (if (params.len > 0) params[1..] else params) else null,
+        .rest = function.rest,
         .returns = function.returns,
         .doc = function.doc,
         .accepts_unknown = function.accepts_unknown,

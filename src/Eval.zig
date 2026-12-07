@@ -603,16 +603,19 @@ const Evaluator = struct {
             const name = e.tree.tokenSlice(e.tree.lastToken(e.data(node).lhs));
             return e.fail(token, "'{s}' returns nothing, it can only be used as `use {s}...`", .{ name, e.tree.source[e.tree.tokens.items(.start)[e.tree.firstToken(e.data(node).lhs)]..e.tree.tokens.items(.end)[e.tree.lastToken(e.data(node).lhs)]] });
         };
-        // Declared parameters: the count must match.
-        if (callee.function.params) |params| if (params.len != args.len) {
-            return e.fail(token, "expected {d} argument(s), found {d}", .{ params.len, args.len });
-        };
+        // Declared parameters: the count must match (at least, with `rest`).
+        const rest = callee.function.rest;
+        if (callee.function.params) |params| {
+            if (rest == null and params.len != args.len) return e.fail(token, "expected {d} argument(s), found {d}", .{ params.len, args.len });
+            if (args.len < params.len) return e.fail(token, "expected at least {d} argument(s), found {d}", .{ params.len, args.len });
+        }
         // `.file("x")` arguments meet their parameter types here.
-        const call_args = if (callee.function.params) |params| blk: {
+        const call_args = if (callee.function.params != null or rest != null) blk: {
+            const params = callee.function.params orelse &.{};
             const resolved_args = try e.arena.dupe(Value, args);
             for (resolved_args, 0..) |*arg, i| {
-                if (i >= params.len) break;
-                arg.* = schema.resolveInits(&ctx, arg.*, params[i], .fail) catch |err| switch (err) {
+                const param = if (i < params.len) params[i] else rest orelse break;
+                arg.* = schema.resolveInits(&ctx, arg.*, param, .fail) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.CallFailed => return e.fail(token, "{s}", .{ctx.message orelse "init failed"}),
                 };

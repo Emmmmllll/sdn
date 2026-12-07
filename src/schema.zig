@@ -50,7 +50,7 @@ pub fn createTypesLibrary(gpa: Allocator) Allocator.Error!Module {
     try lib.put(gpa, "optional", .{ .function = &optional_fn }, "`optional(T)`: `T` or null. Missing fields are null.");
     try lib.put(gpa, "enum", .{ .function = &enum_fn }, "`enum(.a, .b)`: one of the enum literals.");
     try lib.put(gpa, "struct", .{ .function = &struct_fn }, "`struct{ name: T, ... }`: an object with these fields.");
-    try lib.put(gpa, "union", .{ .function = &union_fn }, "`union{ a: T, b: types.void }`: an object with one of these fields, or `.b` for a field without payload.");
+    try lib.put(gpa, "union", .{ .function = &union_fn }, "`union{ a: T, b: types.void }`: an object with one of these fields, or `.b` for a field without payload. With `explicit: false`, a value of one of the field types; the field is chosen by the value's type and the fields' inits can be used directly.");
     try lib.put(gpa, "function", .{ .function = &function_fn }, "`function{ params: [T, ...], returns: T }`: a function value, e.g. a lambda `[x] => x * 2`.");
     try lib.put(gpa, "map", .{ .function = &map_fn }, "`map(T)`: an object with any field names whose values are `T`.");
     try lib.put(gpa, "DataSource", .{ .type = &data_source }, data_source.doc);
@@ -86,6 +86,15 @@ pub fn typeOfValue(v: Value) *const Type {
 /// Whether values of `actual` can be values of `expected`.
 pub fn compatible(actual: *const Type, expected: *const Type) bool {
     if (actual.kind == .any or expected.kind == .any) return true;
+    if (expected.isImplicitUnion()) {
+        if (actual == expected) return true;
+        for (expected.kind.@"union") |f| if (compatible(actual, f.type)) return true;
+        return false;
+    }
+    if (actual.isImplicitUnion()) {
+        for (actual.kind.@"union") |f| if (compatible(f.type, expected)) return true;
+        return false;
+    }
     return switch (expected.kind) {
         .optional => |child| actual.kind == .optional or compatible(actual, child),
         .number => actual.kind == .int or actual.kind == .float or actual.kind == .number,
@@ -196,8 +205,129 @@ fn makeStruct(ctx: *Context, args: []const Value) Error!Value {
 }
 
 fn makeUnion(ctx: *Context, args: []const Value) Error!Value {
-    const fields = try fieldsOf(ctx, try ctx.expectSingleArgValue(args), false);
-    return newType(ctx, .@"union"("", fields));
+    // `explicit: false` is an option, not a field: fields are types.
+    const object = try ctx.expectObject(try ctx.expectSingleArgValue(args));
+    var explicit = true;
+    var field_values: std.ArrayList(Value.Field) = .empty;
+    for (object) |f| {
+        const v = f.value.resolved();
+        if (std.mem.eql(u8, f.name, "explicit") and v == .bool) {
+            explicit = v.bool;
+            continue;
+        }
+        try field_values.append(ctx.arena, f);
+    }
+    const fields = try fieldsOf(ctx, .{ .object = field_values.items }, false);
+    if (explicit) return newType(ctx, .@"union"("", fields));
+    if (implicitConflict(fields)) |conflict| return ctx.fail("{s}", .{try conflict.message(ctx.arena, fields)});
+    return newType(ctx, .implicitUnion("", fields));
+}
+
+// ---------------------------------------------------------------------------
+// Implicit unions (`explicit: false`)
+
+/// What values a member of an implicit union takes; no two members may take
+/// the same.
+const Shape = enum { bool, string, number, list, object, enum_literal, quantity, type, function, @"opaque", invalid };
+
+fn shapeOf(t: *const Type) Shape {
+    return switch (t.kind) {
+        .bool => .bool,
+        .string => .string,
+        .int, .float, .number => .number,
+        .list => .list,
+        .@"struct", .map => .object,
+        .@"union" => if (t.explicit) .object else .invalid,
+        .@"enum" => .enum_literal,
+        .quantity => .quantity,
+        .type => .type,
+        .function => .function,
+        .@"opaque" => .@"opaque",
+        .any, .optional, .void, .nothing => .invalid,
+    };
+}
+
+/// Why the fields can't form an implicit union.
+pub const Conflict = struct {
+    first: usize,
+    /// Equal to `first`: that field's type can't be a member.
+    second: usize,
+    /// The init (or enum literal) both fields have, if that is the conflict.
+    init: []const u8 = "",
+
+    pub fn message(c: Conflict, arena: Allocator, fields: []const Type.Field) Allocator.Error![]const u8 {
+        const a = fields[c.first];
+        const b = fields[c.second];
+        if (c.first == c.second) return std.fmt.allocPrint(arena, "'{s}': {s} can't be a field of a union with `explicit: false` (the field is chosen by the value)", .{ a.name, describe(a.type) });
+        if (c.init.len != 0) return std.fmt.allocPrint(arena, "'{s}' and '{s}' both have '.{s}'; with `explicit: false` it must name one field", .{ a.name, b.name, c.init });
+        return std.fmt.allocPrint(arena, "'{s}' and '{s}' take the same kind of value ({s}); with `explicit: false` the field is chosen by the value", .{ a.name, b.name, describe(b.type) });
+    }
+};
+
+/// Null if `fields` can form an implicit union: each takes a different kind
+/// of value, and no two share an init or enum literal name. Also works at
+/// comptime.
+pub fn implicitConflict(fields: []const Type.Field) ?Conflict {
+    for (fields, 0..) |f, i| {
+        const shape = shapeOf(f.type);
+        if (shape == .invalid) return .{ .first = i, .second = i };
+        for (fields[0..i], 0..) |other, j| {
+            if (shapeOf(other.type) == shape and (shape != .@"opaque" or other.type == f.type)) return .{ .first = j, .second = i };
+            for (f.type.inits) |init| if (other.type.findInit(init.name) != null or hasEnumName(other.type, init.name)) {
+                return .{ .first = j, .second = i, .init = init.name };
+            };
+            if (f.type.kind == .@"enum") for (f.type.kind.@"enum") |name| if (other.type.findInit(name) != null) {
+                return .{ .first = j, .second = i, .init = name };
+            };
+        }
+    }
+    return null;
+}
+
+fn hasEnumName(t: *const Type, name: []const u8) bool {
+    if (t.kind != .@"enum") return false;
+    for (t.kind.@"enum") |n| if (std.mem.eql(u8, n, name)) return true;
+    return false;
+}
+
+/// The field of an implicit union that takes `value`, or null.
+pub fn memberFor(fields: []const Type.Field, value: Value) ?*const Type.Field {
+    const v = value.resolved();
+    const wanted: Shape = switch (v) {
+        .bool => .bool,
+        .string => .string,
+        .int, .float => .number,
+        .list => .list,
+        .object => .object,
+        .enum_literal => .enum_literal,
+        .quantity => .quantity,
+        .type => .type,
+        .function => .function,
+        .@"opaque" => .@"opaque",
+        else => return null,
+    };
+    for (fields) |*f| {
+        if (shapeOf(f.type) != wanted) continue;
+        if (wanted == .@"opaque" and f.type != v.@"opaque".type) continue;
+        return f;
+    }
+    // Strings also name enum values; `.tag` a field of an explicit union.
+    if (v == .string or v == .enum_literal) for (fields) |*f| {
+        if (f.type.kind == .@"enum" or (v == .enum_literal and f.type.kind == .@"union" and f.type.explicit)) return f;
+    };
+    return null;
+}
+
+/// "a string or Source", for messages.
+pub fn describeAlloc(arena: Allocator, t: *const Type) Allocator.Error![]const u8 {
+    if (t.name.len != 0 or !t.isImplicitUnion()) return describe(t);
+    var w: std.Io.Writer.Allocating = .init(arena);
+    const fields = t.kind.@"union";
+    for (fields, 0..) |f, i| {
+        const sep = if (i == 0) "" else if (i + 1 == fields.len) " or " else ", ";
+        w.writer.print("{s}{s}", .{ sep, describe(f.type) }) catch return error.OutOfMemory;
+    }
+    return w.written();
 }
 
 /// `T orelse default`: the type of a struct field with the value used when
@@ -280,7 +410,7 @@ pub fn describe(t: *const Type) []const u8 {
         .list => "a list",
         .optional => "an optional value",
         .@"struct" => "an object",
-        .@"union" => "an object with one field",
+        .@"union" => if (t.explicit) "an object with one field" else "a value of one of the union's types",
         .quantity => "a quantity",
         .void => "no value",
         .type => "a type",
@@ -344,6 +474,7 @@ pub fn resolveInits(ctx: *Context, value: Value, t: *const Type, missing: Missin
             for (fields) |*f| f.value = try resolveInits(ctx, f.value, item, missing);
             return .{ .object = fields };
         },
+        .@"union" => |fields| if (!t.explicit) if (memberFor(fields, v)) |f| return resolveInits(ctx, v, f.type, missing),
         .@"struct" => |struct_fields| if (v == .object) {
             const fields = try ctx.arena.dupe(Value.Field, v.object);
             for (fields) |*f| for (struct_fields) |sf| {
@@ -378,6 +509,7 @@ pub fn resolveInit(ctx: *Context, value: Value, t: *const Type, missing: Missing
     const init = target.findInit(name) orelse {
         // An enum literal may be a value of an enum type instead.
         if (args == null or missing == .keep) return null;
+        if (target.isImplicitUnion()) return ctx.fail("none of {s} has an init '{s}'", .{ try describeAlloc(ctx.arena, target), name });
         return ctx.fail("{s} has no init '{s}'", .{ describe(target), name });
     };
     if (init.value == .function) {
@@ -638,6 +770,13 @@ const Checker = struct {
                 return .{ .object = out.items };
             },
             .@"union" => |fields| {
+                if (!t.explicit) {
+                    const member = memberFor(fields, v) orelse {
+                        try c.issue("expected {s}, found {s}", .{ try describeAlloc(c.arena, t), v.kindName() });
+                        return v;
+                    };
+                    return c.check(v, member.type);
+                }
                 if (v == .enum_literal) {
                     for (fields) |field| {
                         if (field.type.kind == .void and std.mem.eql(u8, field.name, v.enum_literal)) return v;
@@ -983,4 +1122,44 @@ test "schema errors" {
     const s = try env.schema("use types, a: types.list(types.type), b: types.nothing");
     try testing.expect(s.kind.@"struct"[0].type.kind.list.kind == .type);
     try testing.expectEqualStrings("s.sdn:2:4: expected a type, found an integer", message);
+}
+
+test "unions with explicit: false choose the field by the value" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const s = try env.schema(
+        \\use types
+        \\args: types.list(types.union{ explicit: false, text: types.string, src: types.DataSource, n: types.int })
+    );
+    // `.file(...)` is an init of a field's type.
+    try testing.expectEqualStrings(
+        \\{
+        \\  "args": [
+        \\    "a",
+        \\    "b.c",
+        \\    3
+        \\  ]
+        \\}
+        \\
+    , try env.checkSource(s, "args: [\"a\", .file(\"b.c\"), 3]"));
+    try testing.expectEqualStrings(
+        \\args[0]: expected a string, DataSource or an integer, found a bool
+        \\args[1]: none of a string, DataSource or an integer has an init 'dir'
+        \\
+    , try env.checkSource(s, "args: [true, .dir(\"x\")]"));
+
+    // Fields must take different values and not share inits.
+    var message: []const u8 = "";
+    const a = env.arena.allocator();
+    try testing.expectError(error.InvalidSchema, load(a, "use types, a: types.union{ explicit: false, x: types.int, y: types.float }", "s.sdn", env.libraries, &message));
+    try testing.expect(std.mem.indexOf(u8, message, "'x' and 'y' take the same kind of value") != null);
+    try testing.expectError(error.InvalidSchema, load(a, "use types, a: types.union{ explicit: false, x: types.DataSource, y: types.DataSource }", "s.sdn", env.libraries, &message));
+    try testing.expectError(error.InvalidSchema, load(a, "use types, a: types.union{ explicit: false, x: types.optional(types.int) }", "s.sdn", env.libraries, &message));
+    try testing.expect(std.mem.indexOf(u8, message, "'x': an optional value can't be a field") != null);
+    try testing.expectError(error.InvalidSchema, load(a, "use types, a: types.union{ explicit: false, x: types.enum(.file), y: types.DataSource }", "s.sdn", env.libraries, &message));
+    try testing.expect(std.mem.indexOf(u8, message, "both have '.file'") != null);
+    // A field named `explicit` is still a field.
+    const named = try env.schema("use types, a: types.union{ explicit: types.bool }");
+    try testing.expectEqualStrings("explicit", named.kind.@"struct"[0].type.kind.@"union"[0].name);
 }

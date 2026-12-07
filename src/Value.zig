@@ -119,6 +119,10 @@ pub const Type = struct {
     /// `.file("x")` where the type is expected, or `T.file("x")`. A function
     /// is called with the arguments; another value is a constant (`.default`).
     inits: []const Member = &.{},
+    /// For unions: false means the value is one of the field types and the
+    /// field is chosen by the value (`"x"` or `.file("x")`), not named
+    /// (`{ string: "x" }`). The fields' inits are the union's inits.
+    explicit: bool = true,
 
     /// An init or a method.
     pub const Member = struct {
@@ -139,7 +143,15 @@ pub const Type = struct {
 
     pub fn findInit(t: *const Type, name: []const u8) ?*const Member {
         for (t.inits) |*init| if (std.mem.eql(u8, init.name, name)) return init;
+        if (t.isImplicitUnion()) for (t.kind.@"union") |f| {
+            if (f.type.findInit(name)) |init| return init;
+        };
         return null;
+    }
+
+    /// A union whose field is chosen by the value (`explicit: false`).
+    pub fn isImplicitUnion(t: *const Type) bool {
+        return t.kind == .@"union" and !t.explicit;
     }
 
     pub const any: Type = .{ .kind = .any };
@@ -176,6 +188,14 @@ pub const Type = struct {
         return .{
             .kind = .{ .@"union" = fields },
             .name = name,
+        };
+    }
+    /// A union whose field is chosen by the value's type.
+    pub fn implicitUnion(name: []const u8, fields: []const Field) Type {
+        return .{
+            .kind = .{ .@"union" = fields },
+            .name = name,
+            .explicit = false,
         };
     }
     pub fn quantity(opts: QuantityOptions) Type {
@@ -279,6 +299,9 @@ pub const Function = struct {
     /// The parameter types, if declared (library files). Shown by the
     /// language server.
     params: ?[]const *const Type = null,
+    /// The type of any further arguments after `params` (variadic), if
+    /// declared: `run(T...)`.
+    rest: ?*const Type = null,
     /// The result type, if declared.
     returns: ?*const Type = null,
     doc: []const u8 = "",

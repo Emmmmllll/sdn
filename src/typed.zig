@@ -7,7 +7,9 @@
 //! - optionals (`null`), enums (`.name` or "name")
 //! - structs from objects (missing fields use their default; unknown fields
 //!   are an error unless `ignore_unknown_fields`), tuples from lists
-//! - tagged unions from `{ tag: payload }` or `.tag` for void payloads
+//! - tagged unions from `{ tag: payload }` or `.tag` for void payloads; with
+//!   `pub const sdn_explicit = false` from a value of one of the field types
+//!   (`"x"`, `.file("x")`), the field chosen by the value
 //! - slices and arrays from lists, `[]const u8` (and `[:0]const u8`, `[N]u8`) from strings
 //! - `sdn.Value` keeps the evaluated value, `sdn.Value.Quantity` a quantity
 //! - `typed.Map(V)` from objects with any field names (schema `map(V)`)
@@ -275,10 +277,26 @@ fn typeOf(comptime T: type, comptime depth: usize) Type {
                 out.* = .{ .name = name, .type = if (F == void) &.void else typePtr(F, depth), .doc = docOf(T, name) };
             }
             const final = fields;
+            if (!isExplicit(T)) {
+                if (@import("schema.zig").implicitConflict(&final)) |c| {
+                    const a = final[c.first].name;
+                    const b = final[c.second].name;
+                    if (c.first == c.second) @compileError(@typeName(T) ++ ": field '" ++ a ++ "' can't be part of a union with `sdn_explicit = false` (void, optional or any)");
+                    if (c.init.len != 0) @compileError(@typeName(T) ++ ": fields '" ++ a ++ "' and '" ++ b ++ "' both have '." ++ c.init ++ "' (`sdn_explicit = false`)");
+                    @compileError(@typeName(T) ++ ": fields '" ++ a ++ "' and '" ++ b ++ "' take the same kind of value (`sdn_explicit = false`)");
+                }
+                break :blk .implicitUnion("", &final);
+            }
             break :blk .@"union"("", &final);
         },
         else => .any,
     };
+}
+
+/// False for a union with `pub const sdn_explicit = false`: its field is
+/// chosen by the value's type.
+fn isExplicit(comptime T: type) bool {
+    return !(@typeInfo(T) == .@"union" and @hasDecl(T, "sdn_explicit") and !T.sdn_explicit);
 }
 
 fn hasSdnType(comptime T: type) bool {
@@ -353,6 +371,59 @@ test "opaque values into Zig types" {
     try testing.expectEqualStrings("x", parsed.value.out.?.dir);
     try testing.expectEqualStrings("a.txt in x", parsed.value.label);
     try testing.expect(parsed.value.view == .@"opaque");
+}
+
+test "unions chosen by the value and rest arguments" {
+    const test_types = @import("test_types.zig");
+    const Path = struct {
+        name: []const u8,
+
+        pub const sdn_type = &test_types.Path.path_type;
+        pub fn fromOpaque(o: *const value_types.Opaque) @This() {
+            const data: *const test_types.Path.Data = @ptrCast(@alignCast(o.userdata.?));
+            return .{ .name = data.name };
+        }
+    };
+    const Arg = union(enum) {
+        text: []const u8,
+        path: Path,
+        pub const sdn_explicit = false;
+    };
+    const C = struct { args: []const Arg, one: Arg, label: []const u8 };
+    try testing.expect(schemaOf(Arg).isImplicitUnion());
+
+    var host = try test_types.Path.module(testing.allocator);
+    defer host.deinit(testing.allocator);
+    var d: Diagnostics = .init(testing.allocator);
+    defer d.deinit();
+    errdefer std.debug.print("{f}", .{d});
+    const parsed = try eval(C, testing.allocator,
+        \\use host
+        \\args: ["a", .file("x/b.txt")]
+        \\one: .file("c.txt")
+        \\label: host.cat("a", .file("x/b.txt"), "c")
+    , .{ .libraries = &.{.{ .name = "host", .module = &host }}, .diagnostics = &d });
+    defer parsed.deinit();
+    const v = parsed.value;
+    try testing.expectEqualStrings("a", v.args[0].text);
+    try testing.expectEqualStrings("b.txt", v.args[1].path.name);
+    try testing.expectEqualStrings("c.txt", v.one.path.name);
+    try testing.expectEqualStrings("a b.txt c", v.label);
+
+    // Values that fit no field.
+    const cases = [_]struct { [:0]const u8, []const u8 }{
+        .{ "args: [1], one: \"x\", label: \"\"", "1:8: args[0]: expected a string or Path, found an integer\n" },
+        .{ "args: [], one: .dir(\"x\"), label: \"\"", "1:11: one: none of a string or Path has an init 'dir'\n" },
+    };
+    for (cases) |case| {
+        var d2: Diagnostics = .init(testing.allocator);
+        defer d2.deinit();
+        try testing.expectError(error.InvalidDocument, eval(C, testing.allocator, case[0], .{ .diagnostics = &d2 }));
+        var text: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer text.deinit();
+        try text.writer.print("{f}", .{d2});
+        try testing.expectEqualStrings(case[1], text.written());
+    }
 }
 
 test "schemas from Zig types" {
@@ -503,6 +574,9 @@ const Converter = struct {
             if (v == .@"opaque" and v.@"opaque".type == T.sdn_type) return T.fromOpaque(v.@"opaque");
             return c.fail("expected {s}, found {s}", .{ T.sdn_type.name, v.kindName() });
         }
+        // A union whose field is chosen by the value's type: the opaque
+        // value may be one of the fields.
+        if (comptime !isExplicit(T)) return c.convertImplicitUnion(T, value);
         // Other Zig types get the value view of an opaque value (optionals
         // first unwrap, their child may be the opaque type).
         if (value == .@"opaque" and @typeInfo(T) != .optional) {
@@ -653,6 +727,27 @@ const Converter = struct {
             }
         }
         return result;
+    }
+
+    fn convertImplicitUnion(c: *Converter, comptime T: type, raw: Value) ConvertError!T {
+        const schema_mod = @import("schema.zig");
+        const t = comptime schemaOf(T);
+        var v = raw;
+        // `.file("x")`: an init of one of the fields' types.
+        if (v == .init_call or v == .enum_literal) {
+            var ctx: value_types.Context = .{ .arena = c.arena };
+            const created = schema_mod.resolveInit(&ctx, v, t, .fail) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.CallFailed => return c.fail("{s}", .{ctx.message orelse "the init failed"}),
+            };
+            if (created) |new| v = new.resolved();
+        }
+        const member = schema_mod.memberFor(t.kind.@"union", v) orelse
+            return c.fail("expected {s}, found {s}", .{ try schema_mod.describeAlloc(c.arena, t), v.kindName() });
+        inline for (@typeInfo(T).@"union".field_names, @typeInfo(T).@"union".field_types) |name, F| {
+            if (std.mem.eql(u8, name, member.name)) return @unionInit(T, name, try c.convert(F, v));
+        }
+        unreachable;
     }
 
     fn convertTuple(c: *Converter, comptime T: type, comptime info: std.lang.Type.Struct, items: []const Value) ConvertError!T {

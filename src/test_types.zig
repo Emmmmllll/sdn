@@ -34,6 +34,26 @@ pub const Path = struct {
     const join_fn: value_types.Function = .{ .call = join, .params = &.{ &path_type, &.string }, .returns = &path_type };
     const open_fn: value_types.Function = .{ .call = open, .params = &.{&path_type}, .returns = &.string };
     const later_fn: value_types.Function = .{ .call = later, .params = &.{}, .returns = &path_type };
+    /// A string or a Path, chosen by the value.
+    pub const arg_type: value_types.Type = .implicitUnion("", &.{
+        .{ .name = "text", .type = &.string },
+        .{ .name = "path", .type = &path_type },
+    });
+    /// `cat("a", .file("x/b"), ...)`: the texts and file names, space separated.
+    const cat_fn: value_types.Function = .{ .call = cat, .params = &.{}, .rest = &arg_type, .returns = &.string };
+
+    fn cat(ctx: *value_types.Context, args: []const Value) value_types.Error!Value {
+        var w: std.Io.Writer.Allocating = .init(ctx.arena);
+        for (args, 0..) |arg, i| {
+            const text = switch (arg) {
+                .string => |s| s,
+                .@"opaque" => |o| dataOf(o).name,
+                else => return ctx.fail("expected a string or Path, found {s}", .{arg.kindName()}),
+            };
+            w.writer.print("{s}{s}", .{ if (i == 0) "" else " ", text }) catch return error.OutOfMemory;
+        }
+        return .{ .string = w.written() };
+    }
 
     fn make(ctx: *value_types.Context, dir: []const u8, name: []const u8) value_types.Error!Value {
         return .{ .@"opaque" = try ctx.makeOpaque(Data, .{ .dir = dir, .name = name }) };
@@ -81,6 +101,7 @@ pub const Path = struct {
         try host.put(gpa, "Path", .{ .type = &path_type }, path_type.doc);
         try host.put(gpa, "open", .{ .function = &open_fn }, "");
         try host.put(gpa, "later", .{ .function = &later_fn }, "");
+        try host.put(gpa, "cat", .{ .function = &cat_fn }, "");
         return host;
     }
 };

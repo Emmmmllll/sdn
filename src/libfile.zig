@@ -102,6 +102,7 @@ const optional_function: Type = .optional(&any_function);
 
 const function_options: Type = .{ .kind = .{ .@"struct" = &.{
     .{ .name = "params", .type = &optional_list, .doc = "The parameter types, e.g. `[types.string, types.int]`. Default: none." },
+    .{ .name = "rest", .type = &optional_type, .doc = "The type of any number of further arguments after `params` (variadic), e.g. `rest: types.string` for `f(\"a\", \"b\")`. Default: none." },
     .{ .name = "returns", .type = &optional_type, .doc = "The result type. Default: any value. `types.nothing` makes it a function that can only be called in a `use` directive." },
     .{ .name = "doc", .type = &optional_string, .doc = "The documentation. Default: the field's `///` comments." },
     .{ .name = "is", .type = &optional_function, .doc = "What the function does: a lambda like `[x] => x * 2`, called with the checked arguments. Without it, results are only known when the program runs." },
@@ -128,6 +129,8 @@ const module_options: Type = .{ .kind = .{ .@"struct" = &.{
 
 const Declared = struct {
     params: []const *const Type,
+    /// Further arguments (variadic), if any.
+    rest: ?*const Type = null,
     returns: *const Type,
     /// Null: implemented by the program.
     is: ?*const Function,
@@ -136,6 +139,7 @@ const Declared = struct {
 fn makeFunction(ctx: *Context, args: []const Value) Error!Value {
     const arg = try ctx.expectSingleArg(struct {
         params: ?[]const Value = null,
+        rest: ?*const Type = null,
         returns: *const Type = &.any,
         doc: []const u8 = "",
         is: ?*const Function = null,
@@ -153,6 +157,7 @@ fn makeFunction(ctx: *Context, args: []const Value) Error!Value {
     const declared = try ctx.arena.create(Declared);
     declared.* = .{
         .params = params,
+        .rest = arg.rest,
         .returns = arg.returns,
         .is = arg.is,
     };
@@ -161,6 +166,7 @@ fn makeFunction(ctx: *Context, args: []const Value) Error!Value {
         .call = callDeclared,
         .userdata = declared,
         .params = params,
+        .rest = arg.rest,
         .returns = arg.returns,
         .doc = arg.doc,
         .accepts_unknown = true,
@@ -183,12 +189,14 @@ fn probe(ctx: *Context, function: *const Function, params: []const *const Type, 
 
 fn callDeclared(ctx: *Context, args: []const Value) Error!Value {
     const declared: *const Declared = @ptrCast(@alignCast(ctx.userdata.?));
-    if (args.len != declared.params.len) return ctx.fail("expected {d} argument(s), found {d}", .{ declared.params.len, args.len });
+    if (declared.rest == null and args.len != declared.params.len) return ctx.fail("expected {d} argument(s), found {d}", .{ declared.params.len, args.len });
+    if (args.len < declared.params.len) return ctx.fail("expected at least {d} argument(s), found {d}", .{ declared.params.len, args.len });
 
     // Check the arguments; values only known later pass for now.
     const checked = try ctx.arena.alloc(Value, args.len);
     var any_unknown = false;
-    for (args, declared.params, checked, 0..) |arg, param, *out, i| {
+    for (args, checked, 0..) |arg, *out, i| {
+        const param = if (i < declared.params.len) declared.params[i] else declared.rest.?;
         if (arg.resolved() == .unknown) {
             any_unknown = true;
             out.* = arg;
@@ -252,7 +260,7 @@ fn makeOpaque(ctx: *Context, args: []const Value) Error!Value {
             continue;
         }
         const declared = try declaredOf(ctx, f, "init");
-        out.* = .{ .name = f.name, .doc = f.value.function.doc, .value = try declareFunction(ctx, declared.params, t, f.value.function.doc, t) };
+        out.* = .{ .name = f.name, .doc = f.value.function.doc, .value = try declareFunction(ctx, declared.params, declared.rest, t, f.value.function.doc, t) };
     }
     const methods = try ctx.arena.alloc(Type.Member, arg.methods.len);
     for (arg.methods, methods) |f, *out| {
@@ -261,7 +269,7 @@ fn makeOpaque(ctx: *Context, args: []const Value) Error!Value {
         const params = try ctx.arena.alloc(*const Type, declared.params.len + 1);
         params[0] = t;
         @memcpy(params[1..], declared.params);
-        out.* = .{ .name = f.name, .doc = f.value.function.doc, .value = try declareFunction(ctx, params, declared.returns, f.value.function.doc, t) };
+        out.* = .{ .name = f.name, .doc = f.value.function.doc, .value = try declareFunction(ctx, params, declared.rest, declared.returns, f.value.function.doc, t) };
     }
     t.* = .@"opaque"("", arg.doc, inits, .{ .methods = methods, .value_type = arg.value });
     return .{ .type = t };
@@ -280,13 +288,18 @@ fn declaredOf(ctx: *Context, f: Value.Field, what: []const u8) Error!*const Decl
 }
 
 /// A function only the program implements, with `lib.self` replaced by `self`.
-fn declareFunction(ctx: *Context, params: []const *const Type, returns: *const Type, doc: []const u8, self: *const Type) Error!Value {
+fn declareFunction(ctx: *Context, params: []const *const Type, rest: ?*const Type, returns: *const Type, doc: []const u8, self: *const Type) Error!Value {
     const replaced = try ctx.arena.alloc(*const Type, params.len);
     for (params, replaced) |p, *out| out.* = try replaceSelf(ctx.arena, p, self);
     const declared = try ctx.arena.create(Declared);
-    declared.* = .{ .params = replaced, .returns = try replaceSelf(ctx.arena, returns, self), .is = null };
+    declared.* = .{
+        .params = replaced,
+        .rest = if (rest) |r| try replaceSelf(ctx.arena, r, self) else null,
+        .returns = try replaceSelf(ctx.arena, returns, self),
+        .is = null,
+    };
     const function = try ctx.arena.create(Function);
-    function.* = .{ .call = callDeclared, .userdata = declared, .params = replaced, .returns = declared.returns, .doc = doc, .accepts_unknown = true };
+    function.* = .{ .call = callDeclared, .userdata = declared, .params = replaced, .rest = declared.rest, .returns = declared.returns, .doc = doc, .accepts_unknown = true };
     return .{ .function = function };
 }
 
@@ -694,5 +707,38 @@ test "errors in library files" {
     try testing.expectError(error.InvalidLibrary, load(a, "use lib, f: lib.function{ is: 1 }", "t.sdn", libs, &message));
     try testing.expectEqualStrings("t.sdn:1:13: expected a function, found an integer", message);
     try testing.expectError(error.InvalidLibrary, load(a, "use lib, f: lib.function{ run: [] => 1 }", "t.sdn", libs, &message));
-    try testing.expectEqualStrings("t.sdn:1:13: unknown field 'run', expected 'params', 'returns', 'doc' or 'is'", message);
+    try testing.expectEqualStrings("t.sdn:1:13: unknown field 'run', expected 'params', 'rest', 'returns', 'doc' or 'is'", message);
+}
+
+test "rest arguments" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const tools = try env.loadLibrary(
+        \\use lib, use types
+        \\join: lib.function{ rest: types.string, returns: types.string, is: parts => parts.join("-") }
+        \\cat: lib.function{ params: [types.string], rest: types.union{ explicit: false, s: types.string, n: types.int }, returns: types.string }
+    );
+    const ok = try env.run(tools, "use tools\na: tools.join(\"x\", \"y\", \"z\")\nb: tools.join()\nc: tools.cat(\"a\", 1, \"b\")");
+    for (ok.errors) |err| std.debug.print("{s}\n", .{err.message});
+    try testing.expectEqual(@as(usize, 0), ok.errors.len);
+    try testing.expectEqualStrings("x-y-z", ok.value.object[0].value.string);
+    try testing.expectEqualStrings("", ok.value.object[1].value.string);
+    try testing.expect(ok.value.object[2].value == .unknown);
+
+    const bad = try env.run(tools, "use tools\na: tools.join(1)\nb: tools.cat()\nc: tools.cat(\"a\", true)");
+    try testing.expectEqual(@as(usize, 3), bad.errors.len);
+    try testing.expectEqualStrings("argument 1: expected a string, found an integer", bad.errors[0].message);
+    try testing.expectEqualStrings("expected at least 1 argument(s), found 0", bad.errors[1].message);
+    try testing.expectEqualStrings("argument 2: expected a string or an integer, found a bool", bad.errors[2].message);
+
+    // Round trip through a generated library file.
+    const a = env.arena.allocator();
+    const generated = try @import("libgen.zig").generate(a, "tools", tools);
+    try testing.expect(std.mem.indexOf(u8, generated.text, "join: lib.function{ params: [], rest: types.string, returns: types.string }") != null);
+    try testing.expect(std.mem.indexOf(u8, generated.text, "explicit: false,") != null);
+    const again = try env.loadLibrary(try a.dupeSentinel(u8, generated.text, 0));
+    const cat = again.get("cat").?.value.function;
+    try testing.expect(cat.rest.?.isImplicitUnion());
+    try testing.expectEqual(@as(usize, 1), cat.params.?.len);
 }

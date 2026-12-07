@@ -329,6 +329,10 @@ const Generator = struct {
                         try g.typeExpr(p, depth + 2);
                     }
                     try out.writeAll(if (params.len == 0) "]" else " ]");
+                    if (f.rest) |r| {
+                        try out.writeAll(", rest: ");
+                        try g.typeExpr(r, depth + 2);
+                    }
                     if (group[0] == 'm') if (f.returns) |r| {
                         try out.writeAll(", returns: ");
                         try g.typeExpr(r, depth + 2);
@@ -402,6 +406,11 @@ const Generator = struct {
                         try g.typeExpr(p, depth);
                     }
                     try out.writeAll(if (params.len == 0) "]" else " ]");
+                    first = false;
+                }
+                if (f.rest) |r| {
+                    try out.writeAll(if (first) " rest: " else ", rest: ");
+                    try g.typeExpr(r, depth);
                     first = false;
                 }
                 if (f.returns) |r| {
@@ -519,6 +528,11 @@ const Generator = struct {
             },
             .@"struct", .@"union" => |fields| {
                 try out.writeAll(if (t.kind == .@"struct") "types.struct{" else "types.union{");
+                if (!t.explicit) {
+                    try out.writeByte('\n');
+                    try g.indent(depth + 1);
+                    try out.writeAll("explicit: false,");
+                }
                 // Fields with docs go on their own lines.
                 for (fields) |f| {
                     try out.writeByte('\n');

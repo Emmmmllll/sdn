@@ -237,7 +237,9 @@ examples/runner.zig  an example runner (`zig build example-runner`)
   it would point to a stack temporary.
 - Entry point: `const parsed = try sdn.eval(Config, gpa, source, .{ .libraries = ..., .add_std = true, .diagnostics = &diag })`,
   `defer parsed.deinit()`. Converts into structs (defaults, optionals as
-  null), tuples, tagged unions (`{ tag: payload }` or `.tag`), enums,
+  null), tuples, tagged unions (`{ tag: payload }` or `.tag`; with
+  `pub const sdn_explicit = false` chosen by the value's type, checked at
+  comptime), enums,
   slices/arrays, strings, `sdn.Value`, `sdn.Value.Quantity`, `sdn.typed.Map(V)`
   (objects with any keys, `entries` in document order, `get`, `.empty`). Errors carry
   `line:column` and the field path (`a.b: 300 does not fit into u8`).
@@ -280,6 +282,14 @@ examples/runner.zig  an example runner (`zig build example-runner`)
   `union{ a: T, b: types.void }`, `quantity{ unit: ..., dimension: "..." }`,
   `function{ params, returns }`, and the opaque type `DataSource`
   (`.file("path")`).
+- `union{ explicit: false, text: types.string, src: pckr.Source }`
+  (`Type.explicit = false`, `Type.implicitUnion`): the value is one of the
+  field types, the field is chosen by the value (`schema.memberFor`), and the
+  fields' inits are the union's (`findInit` searches them: `.file("x")`).
+  Fields must take different kinds of values (int/float/number count as one,
+  struct/map/explicit union as objects, opaque types by identity), share no
+  init or enum literal name, and can't be any/optional/void/nothing
+  (`schema.implicitConflict`). `explicit` is the option only with a bool value.
 - `types.type`: the value must be a type (parameters of `list`, `map`,
   `optional`, `lib.function`'s `params`/`returns`).
 - `types.nothing`: a function returning nothing (`std.schema`, `std.library`, or a library
@@ -344,6 +354,9 @@ os: lib.module{ value: "linux", members{ theme: "dark" } }
 ```
 - Objects become nested modules, other values constants; `lib.unit` takes the
   field name as its name.
+- `rest: T` (`Function.rest`): any number of further arguments after
+  `params` (variadic), each checked and init-resolved against `T`; editors
+  show `f(string, T...)`. With `is`, use a variadic lambda `args => ...`.
 - `is` (optional, default null): a lambda (`is: [name] => "Hi, $name"`) or
   another function value. Arguments are checked against `params`, results
   against `returns`. There is no `.shell`: running commands or other OS
