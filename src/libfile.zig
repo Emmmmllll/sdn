@@ -216,6 +216,11 @@ fn checkValue(ctx: *Context, value: Value, t: *const Type, what: []const u8, ind
     var issues: std.ArrayList(schema.Issue) = .empty;
     const checked = try schema.check(ctx.arena, value, t, &issues);
     if (issues.items.len == 0) return checked;
+    // An init call inside the argument failed: the error is there.
+    if (issues.items[0].at) |at| {
+        ctx.at = at;
+        return ctx.fail("{s}", .{issues.items[0].message});
+    }
     var path: std.Io.Writer.Allocating = .init(ctx.arena);
     Ast.formatPath(issues.items[0].path, &path.writer) catch return error.OutOfMemory;
     const sep = if (path.written().len != 0) ": " else "";

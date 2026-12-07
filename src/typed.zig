@@ -171,7 +171,7 @@ pub fn reportAnalysis(d: *Diagnostics, arena: Allocator, result: analysis.Analys
         var path: std.Io.Writer.Allocating = .init(arena);
         Ast.formatPath(issue.path, &path.writer) catch return error.OutOfMemory;
         const sep = if (path.written().len != 0) ": " else "";
-        try d.add(tree, tree.locatePath(issue.path), "{s}{s}{s}", .{ path.written(), sep, issue.message });
+        try d.add(tree, Value.SourceToken.in(issue.at, tree) orelse tree.locatePath(issue.path), "{s}{s}{s}", .{ path.written(), sep, issue.message });
     }
 }
 

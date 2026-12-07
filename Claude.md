@@ -115,6 +115,12 @@ library, CLI (`sdn`), formatter and (later) language server in Zig 0.17.
 - Creating opaque values in library functions: `ctx.makeOpaque(T, value)`
   (copies into `ctx.arena`) or `ctx.makeOpaqueFromPtr(T, ptr)`; both use
   `T.sdn_type` and return `*Opaque` (`.{ .@"opaque" = o }`).
+- Init calls remember where they are written (`InitCall.at`, a
+  `Value.SourceToken` with its tree). When an init fails, the innermost one
+  sets `CallContext.at`/`schema.Issue.at`, and errors point at its name
+  (`.file()` inside `.run(...)`), not at the field. Tokens from another tree
+  (schema defaults, libraries) are ignored (`SourceToken.in`). Resolving an
+  init call also resolves its arguments against the init's `params`/`rest`.
 - Fields with a type known from the schema (or `sdn.eval`'s `T`) resolve
   `.file(...)` right away while evaluating (`Eval.Options.expected`,
   `analysis.Options.expected`), so `"$out.dir"` works. Inits the type

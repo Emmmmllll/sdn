@@ -442,7 +442,7 @@ const Diagnostics = struct {
     /// A schema problem, at the field it is about.
     fn reportIssue(d: *Diagnostics, issue: sdn.schema.Issue) !void {
         d.count += 1;
-        const token = d.tree.locatePath(issue.path) orelse {
+        const token = sdn.Value.SourceToken.in(issue.at, d.tree) orelse d.tree.locatePath(issue.path) orelse {
             try d.w.print("{s}: error: ", .{d.path});
             try writeIssue(d.w, issue);
             return;

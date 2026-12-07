@@ -38,6 +38,22 @@ pub const Value = union(enum) {
     pub const InitCall = struct {
         name: []const u8,
         args: []const Value,
+        /// Where it is written, if the evaluator made it: errors of the
+        /// init point there.
+        at: ?SourceToken = null,
+    };
+
+    /// A token of a parsed document: `tree` is the `*const Ast`, so a token
+    /// from another file (a schema default, a library) isn't used in this one.
+    pub const SourceToken = struct {
+        tree: *const anyopaque,
+        token: u32,
+
+        /// The token if it is in `tree`.
+        pub fn in(at: ?SourceToken, tree: *const anyopaque) ?u32 {
+            const t = at orelse return null;
+            return if (t.tree == tree) t.token else null;
+        }
     };
 
     pub const Field = struct {
@@ -329,6 +345,9 @@ pub const Context = struct {
     userdata: ?*anyopaque = null,
     /// Set by `fail`.
     message: ?[]const u8 = null,
+    /// Where the innermost failing init call is written, if known:
+    /// `.file()` inside `.run(...)`.
+    at: ?Value.SourceToken = null,
     /// The evaluator making the call (opaque); lambdas use it to tell
     /// whether their errors were already reported.
     evaluator: ?*anyopaque = null,
@@ -348,8 +367,10 @@ pub const Context = struct {
         inner.userdata = function.userdata;
         inner.message = null;
         inner.reported = false;
+        inner.at = null;
         const result = function.call(&inner, args);
         ctx.message = inner.message;
+        if (inner.at) |at| ctx.at = at;
         ctx.reported = inner.reported;
         return result;
     }

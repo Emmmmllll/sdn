@@ -506,6 +506,11 @@ pub fn resolveInit(ctx: *Context, value: Value, t: *const Type, missing: Missing
     };
     var target = t;
     while (target.kind == .optional) target = target.kind.optional;
+    // Errors of this init point at where it is written, unless a nested
+    // one already did.
+    errdefer if (ctx.at == null and value == .init_call) {
+        ctx.at = value.init_call.at;
+    };
     const init = target.findInit(name) orelse {
         // An enum literal may be a value of an enum type instead.
         if (args == null or missing == .keep) return null;
@@ -513,7 +518,20 @@ pub fn resolveInit(ctx: *Context, value: Value, t: *const Type, missing: Missing
         return ctx.fail("{s} has no init '{s}'", .{ describe(target), name });
     };
     if (init.value == .function) {
-        return try ctx.callFunction(init.value.function, args orelse &.{});
+        const function = init.value.function;
+        // Arguments meet their parameter types, like in a call:
+        // `.file("x")` in `.run("gcc", .file("x"))`.
+        const raw_args = args orelse &.{};
+        const params = function.params orelse &.{};
+        const call_args = if (function.params != null or function.rest != null) blk: {
+            const resolved = try ctx.arena.dupe(Value, raw_args);
+            for (resolved, 0..) |*arg, i| {
+                const param = if (i < params.len) params[i] else function.rest orelse break;
+                arg.* = try resolveInits(ctx, arg.*, param, .fail);
+            }
+            break :blk resolved;
+        } else raw_args;
+        return try ctx.callFunction(function, call_args);
     }
     if (args != null) return ctx.fail("'{s}' of {s} is a constant, not a function", .{ name, describe(target) });
     return init.value;
@@ -655,6 +673,9 @@ fn fail(arena: Allocator, tree: *const Ast, name: []const u8, token: Ast.TokenIn
 pub const Issue = struct {
     path: []const Ast.PathSegment,
     message: []const u8,
+    /// Where it is, if more precise than `path`: an init call inside an
+    /// argument (`.file()` in `.run(...)`).
+    at: ?Value.SourceToken = null,
 };
 
 /// Checks `value` against `t`. Returns the value with defaults filled in
@@ -691,6 +712,7 @@ const Checker = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.CallFailed => {
                     try c.issue("{s}", .{ctx.message orelse "the init failed"});
+                    c.issues.items[c.issues.items.len - 1].at = ctx.at;
                     return v;
                 },
             };

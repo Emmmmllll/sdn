@@ -391,7 +391,7 @@ pub const Document = struct {
             try list.append(arena, .{ .loc = doc.tokenLoc(err.token), .severity = .@"error", .message = err.text });
         }
         for (doc.schema_issues) |issue| {
-            const loc: Loc = if (doc.tree.locatePath(issue.path)) |token| doc.tokenLoc(token) else .{ .start = 0, .end = 0 };
+            const loc: Loc = if (Value.SourceToken.in(issue.at, doc.tree) orelse doc.tree.locatePath(issue.path)) |token| doc.tokenLoc(token) else .{ .start = 0, .end = 0 };
             var w: std.Io.Writer.Allocating = .init(arena);
             if (issue.path.len != 0) {
                 Ast.formatPath(issue.path, &w.writer) catch return error.OutOfMemory;
@@ -2474,6 +2474,15 @@ test "init calls with rest arguments in the editor" {
     defer typed_doc.deinit();
     const hover = (try typed_doc.hover(a, std.mem.indexOf(u8, typed, "file").?)).?;
     try testing.expectEqualStrings("```sdn\n.file(a string) -> Path\n```\n\nA file path.\n\nAn init of `host.Path` (one of a string or Path).", hover);
+
+    // A failing init inside the arguments is marked where it is written.
+    const broken = "build: .run(\"gcc\", .file())\n";
+    const broken_doc = try Document.init(testing.allocator, broken, options);
+    defer broken_doc.deinit();
+    const diags = try broken_doc.diagnostics(a);
+    try testing.expectEqual(@as(usize, 1), diags.len);
+    try testing.expectEqualStrings("file", broken[diags[0].loc.start..diags[0].loc.end]);
+    try testing.expectEqualStrings("expected 1 argument(s), found 0", diags[0].message);
 }
 
 test "documents being typed" {

@@ -227,7 +227,7 @@ const Evaluator = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.CallFailed => {
                     e.slots[decl] = .failed;
-                    return e.fail(name_token, "{s}", .{ctx.message orelse "init failed"});
+                    return e.fail(Value.SourceToken.in(ctx.at, e.tree) orelse name_token, "{s}", .{ctx.message orelse "init failed"});
                 },
             };
         };
@@ -586,7 +586,7 @@ const Evaluator = struct {
         // `.file(...)` waits for the type it meets to find its init.
         if (callee == .enum_literal) {
             const call = try e.arena.create(Value.InitCall);
-            call.* = .{ .name = callee.enum_literal, .args = args };
+            call.* = .{ .name = callee.enum_literal, .args = args, .at = .{ .tree = e.tree, .token = e.mainToken(e.data(node).lhs) + 1 } };
             return .{ .init_call = call };
         }
         var ctx: value_types.Context = .{ .arena = e.arena, .evaluator = e };
@@ -617,7 +617,7 @@ const Evaluator = struct {
                 const param = if (i < params.len) params[i] else rest orelse break;
                 arg.* = schema.resolveInits(&ctx, arg.*, param, .fail) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    error.CallFailed => return e.fail(token, "{s}", .{ctx.message orelse "init failed"}),
+                    error.CallFailed => return e.fail(Value.SourceToken.in(ctx.at, e.tree) orelse token, "{s}", .{ctx.message orelse "init failed"}),
                 };
             }
             break :blk resolved_args;
