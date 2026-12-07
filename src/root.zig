@@ -16,6 +16,7 @@ pub const typed = @import("typed.zig");
 pub const eval = typed.eval;
 pub const fromValue = typed.fromValue;
 pub const schemaOf = typed.schemaOf;
+pub const Map = typed.Map;
 pub const Opaque = @import("Value.zig").Opaque;
 pub const Parsed = typed.Parsed;
 pub const Diagnostics = typed.Diagnostics;

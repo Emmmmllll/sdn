@@ -232,7 +232,8 @@ examples/runner.zig  an example runner (`zig build example-runner`)
 - Entry point: `const parsed = try sdn.eval(Config, gpa, source, .{ .libraries = ..., .add_std = true, .diagnostics = &diag })`,
   `defer parsed.deinit()`. Converts into structs (defaults, optionals as
   null), tuples, tagged unions (`{ tag: payload }` or `.tag`), enums,
-  slices/arrays, strings, `sdn.Value`, `sdn.Value.Quantity`. Errors carry
+  slices/arrays, strings, `sdn.Value`, `sdn.Value.Quantity`, `sdn.typed.Map(V)`
+  (objects with any keys, `entries` in document order, `get`, `.empty`). Errors carry
   `line:column` and the field path (`a.b: 300 does not fit into u8`).
 - Decl literals like Zig: `.name` is `T.name` (a constant of type `T`),
   `.name(args)` / `.name{ ... }` call `T.name`, which returns `T` or `!T`.
@@ -430,7 +431,7 @@ os: lib.module{ value: "linux", members{ theme: "dark" } }
   runners: `if (try sdn.runner.handleArgs(gpa, io, args[1..], .{ .schema =
   sdn.schemaOf(Config), .libraries = libs })) return;`.
 - `sdn.schemaOf(T)`: schema from a Zig type (int ranges, optionals,
-  slices, enums, unions, Zig defaults as field defaults, `sdn_type`,
+  slices, enums, unions, `typed.Map(V)` as `map(V)`, Zig defaults as field defaults, `sdn_type`,
   `pub const sdn_docs = .{ .field = "doc" }`; deep/recursive types end in
   `any`).
 - Library files of a description may use the types of earlier libraries

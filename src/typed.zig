@@ -10,6 +10,7 @@
 //! - tagged unions from `{ tag: payload }` or `.tag` for void payloads
 //! - slices and arrays from lists, `[]const u8` (and `[:0]const u8`, `[N]u8`) from strings
 //! - `sdn.Value` keeps the evaluated value, `sdn.Value.Quantity` a quantity
+//! - `typed.Map(V)` from objects with any field names (schema `map(V)`)
 //!
 //! Decl literals work like in Zig. `.name` converts to the declaration
 //! `T.name` if it has type `T`. `.name(args)` and `.name{ ... }` call
@@ -189,6 +190,36 @@ pub fn schemaOf(comptime T: type) *const Type {
     return comptime typePtr(T, 0);
 }
 
+/// An object with any field names whose values are `V`, in document order.
+/// Its schema is `map(V)`. E.g. `env: typed.Map([]const u8) = .empty`.
+pub fn Map(comptime V: type) type {
+    return struct {
+        entries: []const Entry,
+
+        pub const Entry = struct { key: []const u8, value: V };
+        pub const empty: @This() = .{ .entries = &.{} };
+        /// Marks the type for `schemaOf` and the converter.
+        pub const sdn_map_value = V;
+
+        pub fn get(m: @This(), key: []const u8) ?V {
+            for (m.entries) |e| if (std.mem.eql(u8, e.key, key)) return e.value;
+            return null;
+        }
+
+        pub fn contains(m: @This(), key: []const u8) bool {
+            return m.get(key) != null;
+        }
+
+        pub fn count(m: @This()) usize {
+            return m.entries.len;
+        }
+    };
+}
+
+fn isMap(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct" and @hasDecl(T, "sdn_map_value") and T == Map(T.sdn_map_value);
+}
+
 /// The type of `T`: its own `sdn_type` (kept as the same pointer, so
 /// opaque types are recognized), or one derived from it. Deeply nested
 /// (e.g. recursive) types end in `any`.
@@ -215,6 +246,7 @@ fn staticValue(comptime v: Value) *const Value {
 fn typeOf(comptime T: type, comptime depth: usize) Type {
     if (T == Value) return .any;
     if (T == Value.Quantity) return .quantity(.{});
+    if (comptime isMap(T)) return .map(typePtr(T.sdn_map_value, depth));
     return switch (@typeInfo(T)) {
         .bool => .bool,
         .int => .int(.{
@@ -263,6 +295,14 @@ fn docOf(comptime T: type, comptime name: []const u8) []const u8 {
 
 /// A Zig default value as an SDN value, or null if it has none.
 fn valueOf(comptime F: type, comptime v: F) ?Value {
+    if (comptime isMap(F)) {
+        var fields: [v.entries.len]Value.Field = undefined;
+        for (v.entries, &fields) |e, *out| {
+            out.* = .{ .name = e.key, .value = valueOf(F.sdn_map_value, e.value) orelse return null };
+        }
+        const final = fields;
+        return .{ .object = &final };
+    }
     return switch (@typeInfo(F)) {
         .bool => .{ .bool = v },
         .int => if (v >= std.math.minInt(i64) and v <= std.math.maxInt(i64)) .{ .int = v } else null,
@@ -358,6 +398,52 @@ test "schemas from Zig types" {
     , text);
 }
 
+test "maps" {
+    const Opt = struct { level: u8 = 1 };
+    const C = struct {
+        env: Map([]const u8) = .empty,
+        opts: Map(Opt),
+        flags: Map(bool) = .{ .entries = &.{.{ .key = "debug", .value = false }} },
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const text = try @import("libgen.zig").generateSchema(arena.allocator(), schemaOf(C), &.{});
+    try testing.expectEqualStrings(
+        \\use types
+        \\
+        \\env: types.map(types.string) orelse {}
+        \\
+        \\opts: types.map(
+        \\  types.struct{
+        \\    level: types.int{ min: 0, max: 255 } orelse 1,
+        \\  },
+        \\)
+        \\
+        \\flags: types.map(types.bool) orelse { debug: false }
+        \\
+    , text);
+
+    const parsed = try eval(C, testing.allocator,
+        \\env: { HOME: "/home/x", path: "v" }
+        \\opts: { a: {}, b: { level: 3 } }
+    , .{});
+    defer parsed.deinit();
+    const v = parsed.value;
+    try testing.expectEqual(2, v.env.count());
+    try testing.expectEqualStrings("/home/x", v.env.get("HOME").?);
+    try testing.expectEqualStrings("v", v.env.entries[1].value);
+    try testing.expectEqual(1, v.opts.get("a").?.level);
+    try testing.expectEqual(3, v.opts.get("b").?.level);
+    try testing.expect(v.flags.get("debug") == false);
+
+    var d: Diagnostics = .init(testing.allocator);
+    defer d.deinit();
+    try testing.expectError(error.InvalidDocument, eval(C, testing.allocator,
+        \\opts: { a: { level: 300 } }
+    , .{ .diagnostics = &d }));
+    try testing.expect(d.messages.items.len > 0);
+}
+
 /// Converts an evaluated value into `T` without a document, e.g. for values
 /// from libraries. Memory is allocated in `arena`.
 pub fn fromValue(comptime T: type, arena: Allocator, value: Value, diagnostics: ?*Diagnostics) Error!T {
@@ -430,6 +516,16 @@ const Converter = struct {
         if (T == Value.Quantity) {
             if (value != .quantity) return c.mismatch("a quantity", value);
             return value.quantity;
+        }
+        if (comptime isMap(T)) {
+            if (value != .object) return c.mismatch("an object", value);
+            const entries = try c.arena.alloc(T.Entry, value.object.len);
+            for (value.object, entries) |f, *out| {
+                try c.path.append(c.work, .{ .field = f.name });
+                out.* = .{ .key = try c.arena.dupe(u8, f.name), .value = try c.convert(T.sdn_map_value, f.value) };
+                _ = c.path.pop();
+            }
+            return .{ .entries = entries };
         }
 
         switch (@typeInfo(T)) {
