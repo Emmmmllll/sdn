@@ -2118,11 +2118,11 @@ test "fields of builtin functions" {
     const schema_source = "use std.schema()\n";
     const schema_doc = try Document.init(testing.allocator, schema_source, options);
     defer schema_doc.deinit();
-    try testing.expect(std.mem.startsWith(u8, try labels(a, try schema_doc.completions(a, "use std.schema(".len)), ".file( "));
+    try testing.expect(std.mem.startsWith(u8, try labels(a, try schema_doc.completions(a, "use std.schema(".len)), ".file($0) "));
     const libs_source = "use std.library{ tools: }\n";
     const libs_doc = try Document.init(testing.allocator, libs_source, options);
     defer libs_doc.deinit();
-    try testing.expect(std.mem.startsWith(u8, try labels(a, try libs_doc.completions(a, std.mem.indexOf(u8, libs_source, "tools: ").? + 7)), ".file( "));
+    try testing.expect(std.mem.startsWith(u8, try labels(a, try libs_doc.completions(a, std.mem.indexOf(u8, libs_source, "tools: ").? + 7)), ".file($0) "));
 
     const math_source = "use std\nx: std.math.\n";
     const math_doc = try Document.init(testing.allocator, math_source, options);
