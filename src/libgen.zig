@@ -118,7 +118,21 @@ fn collectPositions(
         var value = datas[item].lhs;
         if (tags[value] == .call_object) {
             for (tree.containerItems(datas[value].rhs)) |option| {
-                if (tags[option] == .field and std.mem.eql(u8, tree.identifierName(main_tokens[option]), "members")) value = datas[option].lhs;
+                if (tags[option] != .field) continue;
+                const option_name = tree.identifierName(main_tokens[option]);
+                var option_value = datas[option].lhs;
+                // `lib.module{ members{ ... } }`: the members are the module's.
+                if (std.mem.eql(u8, option_name, "members")) {
+                    value = option_value;
+                    continue;
+                }
+                // `lib.opaque{ inits{ ... }, methods{ ... }, value: types.struct{ ... } }`:
+                // `Path.inits.file`, `Path.methods.join`, `Path.value.dir`.
+                if (tags[option_value] == .call_object) option_value = datas[option_value].rhs;
+                if (tags[option_value] != .object) continue;
+                try path.append(arena, option_name);
+                defer _ = path.pop();
+                try collectPositions(arena, tree, tree.containerItems(option_value), path, positions);
             }
         }
         if (tags[value] == .object) try collectPositions(arena, tree, tree.containerItems(value), path, positions);

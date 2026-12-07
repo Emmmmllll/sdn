@@ -262,10 +262,23 @@ fn describeRunner(server: *Server, arena: Allocator, r: *Runner) !void {
     var matching: std.ArrayList(struct { []const u8, []const u8 }) = .empty;
     for (server.documents.keys(), server.documents.values()) |uri, doc| {
         const path = try filePath(arena, uri) orelse continue;
-        if (server.runnerFor(path) != r) continue;
+        if (server.runnerFor(path) != r and try server.runnerDescribing(arena, path) != r) continue;
         try matching.append(arena, .{ try arena.dupe(u8, uri), try arena.dupe(u8, doc.source) });
     }
     for (matching.items) |m| try server.setDocument(arena, m[0], m[1]);
+}
+
+/// The runner whose description contains the file `path` (its schema or a
+/// library file): opened in the editor, it needs the runner's libraries.
+fn runnerDescribing(server: *Server, arena: Allocator, path: []const u8) !?*Runner {
+    const normalized = try std.fs.path.resolveAlloc(arena, &.{path});
+    for (server.runners.items) |*r| {
+        const loaded = r.loaded orelse continue;
+        for (loaded.files) |file| {
+            if (std.mem.eql(u8, try std.fs.path.resolveAlloc(arena, &.{file}), normalized)) return r;
+        }
+    }
+    return null;
 }
 
 /// The first runner whose document patterns match `path`.
@@ -361,10 +374,15 @@ fn setDocument(server: *Server, arena: Allocator, uri: []const u8, text: []const
     // A runner's schema and libraries count like the program's.
     var libraries = server.libraries;
     var schema = server.schema;
-    if (path) |p| if (server.runnerFor(p)) |r| if (r.loaded) |loaded| {
-        libraries = r.libraries;
-        if (loaded.schema) |s| schema = s;
-    };
+    if (path) |p| {
+        if (server.runnerFor(p)) |r| if (r.loaded) |loaded| {
+            libraries = r.libraries;
+            if (loaded.schema) |s| schema = s;
+        };
+        // The runner's own schema and library files see its libraries
+        // (`use fs` in its schema), but aren't checked against its schema.
+        if (try server.runnerDescribing(arena, p)) |r| libraries = r.libraries;
+    }
     const doc = try ide.Document.init(server.gpa, text, .{
         .libraries = libraries,
         .schema = schema,

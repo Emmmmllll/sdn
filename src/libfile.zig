@@ -333,7 +333,7 @@ pub fn toLibrary(arena: Allocator, fields: []const Value.Field, own: ?Value, doc
 }
 
 /// Records where each member is declared, for go to definition.
-fn annotate(tree: *const Ast, lib: *Module, items: []const Ast.Node.Index, path: []const u8) void {
+fn annotate(arena: Allocator, tree: *const Ast, sema: *const Sema, lib: *Module, items: []const Ast.Node.Index, path: []const u8) Allocator.Error!void {
     lib.source_path = path;
     const tags = tree.nodes.items(.tag);
     const datas = tree.nodes.items(.data);
@@ -346,6 +346,7 @@ fn annotate(tree: *const Ast, lib: *Module, items: []const Ast.Node.Index, path:
         const length: u32 = @intCast(tree.tokenSlice(token).len);
         member.location = .{ .line = loc.line, .column = loc.column, .end_column = loc.column + length };
 
+        if (member.value == .type) try annotateType(arena, tree, sema, member.value.type, datas[item].lhs, path);
         // Nested modules: a plain object, or `lib.module{ members{ ... } }`.
         if (member.value != .module) continue;
         const nested: *Module = @constCast(member.value.module);
@@ -359,7 +360,42 @@ fn annotate(tree: *const Ast, lib: *Module, items: []const Ast.Node.Index, path:
                 continue;
             };
         }
-        if (tags[value] == .object) annotate(tree, nested, tree.containerItems(value), path) else nested.source_path = path;
+        if (tags[value] == .object) try annotate(arena, tree, sema, nested, tree.containerItems(value), path) else nested.source_path = path;
+    }
+}
+
+/// Records where the inits, methods and value fields of an opaque type
+/// declared with `lib.opaque{ ... }` at `node` are declared.
+fn annotateType(arena: Allocator, tree: *const Ast, sema: *const Sema, t: *const Type, node: Ast.Node.Index, path: []const u8) Allocator.Error!void {
+    if (t.kind != .@"opaque") return;
+    const tags = tree.nodes.items(.tag);
+    const datas = tree.nodes.items(.data);
+    const main_tokens = tree.nodes.items(.main_token);
+    if (tags[node] != .call_object) return;
+    const info = &t.kind.@"opaque";
+    for (tree.containerItems(datas[node].rhs)) |option| {
+        if (tags[option] != .field) continue;
+        const option_name = tree.identifierName(main_tokens[option]);
+        const value = datas[option].lhs;
+        if (std.mem.eql(u8, option_name, "value")) {
+            const vt = info.value_type orelse continue;
+            const fields = switch (vt.kind) {
+                .@"struct" => |f| f,
+                else => continue,
+            };
+            const object = schema.typeObjectNode(tree, sema, value, 0) orelse continue;
+            try schema.annotateFields(arena, tree, sema, tree.containerItems(object), fields, path, 0);
+            continue;
+        }
+        const members = if (std.mem.eql(u8, option_name, "inits")) t.inits else if (std.mem.eql(u8, option_name, "methods")) info.methods else continue;
+        if (tags[value] != .object) continue;
+        for (tree.containerItems(value)) |item| {
+            if (tags[item] != .field) continue;
+            const name = tree.identifierName(main_tokens[item]);
+            for (members) |*m| if (std.mem.eql(u8, m.name, name)) {
+                @constCast(m).source = try schema.sourceOf(arena, tree, main_tokens[item], path);
+            };
+        }
     }
 }
 
@@ -402,7 +438,7 @@ pub fn load(
         try doc.appendSlice(arena, std.mem.trim(u8, tree.tokenSlice(t)["//!".len..], " "));
     }
     const lib = try toLibrary(arena, root.object, null, doc.items);
-    annotate(tree, lib, tree.rootItems(), name);
+    try annotate(arena, tree, sema, lib, tree.rootItems(), name);
     return lib;
 }
 

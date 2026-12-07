@@ -125,6 +125,16 @@ pub const Type = struct {
         name: []const u8,
         value: Value,
         doc: []const u8 = "",
+        /// Where it is declared, for types from library files.
+        source: ?*const Source = null,
+    };
+
+    /// Where something is declared in an SDN file. 0-based; columns in bytes.
+    pub const Source = struct {
+        path: []const u8,
+        line: u32,
+        column: u32,
+        end_column: u32,
     };
 
     pub fn findInit(t: *const Type, name: []const u8) ?*const Member {
@@ -220,6 +230,8 @@ pub const Type = struct {
         type: *const Type,
         default: ?*const Value = null,
         doc: []const u8 = "",
+        /// Where it is declared, for types from schema or library files.
+        source: ?*const Source = null,
     };
 };
 

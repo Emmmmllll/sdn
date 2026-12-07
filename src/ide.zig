@@ -568,7 +568,8 @@ pub const Document = struct {
                 .member => |m| try describeMember(arena, doc.tree.identifierName(token), m),
                 .module => |lib| try std.fmt.allocPrint(arena, "library\n\n{s}", .{lib.doc}),
                 .param => |param| try doc.describeParam(arena, param),
-                .none => null,
+                // `p.dir`, `p.join`, `T.file`: parts of types.
+                .none => if (doc.tag(node) == .field_access) try doc.describeTypePart(arena, node) else null,
             },
             .lambda_param => try doc.describeParam(arena, node),
             .lambda, .lambda_variadic => try doc.describeLambda(arena, node),
@@ -748,10 +749,140 @@ pub const Document = struct {
                 .member => |m| doc.memberDefinition(arena, m),
                 .module => |lib| doc.libraryDefinition(arena, lib),
                 .param => |param| .{ .local = doc.tokenLoc(doc.mainToken(param)) },
-                .none => null,
+                // `p.name`, `p.join`, `T.file`: members of types.
+                .none => if (doc.tag(node) == .field_access) try doc.typeMemberDefinition(arena, node) else null,
+            },
+            // `.file(...)`: the init of the expected type.
+            .enum_literal => try doc.initDefinition(arena, node),
+            // A field the schema declares.
+            .field => blk: {
+                const f = try doc.schemaField(arena, node) orelse break :blk null;
+                break :blk sourceDefinition(f.source orelse break :blk null);
             },
             else => null,
         };
+    }
+
+    fn sourceDefinition(source: *const Type.Source) Definition {
+        return .{ .file = .{ .path = source.path, .location = .{ .line = source.line, .column = source.column, .end_column = source.end_column } } };
+    }
+
+    /// An init, method or value field of `t`: where it is declared, or its
+    /// place in the generated library that has the type.
+    fn typePartDefinition(doc: *const Document, arena: Allocator, t: *const Type, group: []const u8, name: []const u8, source: ?*const Type.Source) Allocator.Error!?Definition {
+        if (source) |s| return sourceDefinition(s);
+        const found = try doc.findType(arena, t) orelse return null;
+        return .{ .generated = .{ .library = found.top, .member = try std.fmt.allocPrint(arena, "{s}.{s}.{s}", .{ found.path, group, name }) } };
+    }
+
+    /// The library and path where the type `t` is a member.
+    fn findType(doc: *const Document, arena: Allocator, t: *const Type) Allocator.Error!?struct { top: []const u8, path: []const u8 } {
+        const Search = struct {
+            fn searchType(a: Allocator, lib: *const Module, target: *const Type, path: *std.ArrayList([]const u8), depth: usize) Allocator.Error!bool {
+                if (depth > 16) return false;
+                for (lib.members.keys(), lib.members.values()) |name, m| {
+                    try path.append(a, name);
+                    switch (m.value) {
+                        .type => |found| if (found == target) return true,
+                        .module => |nested| if (try searchType(a, nested, target, path, depth + 1)) return true,
+                        else => {},
+                    }
+                    _ = path.pop();
+                }
+                return false;
+            }
+        };
+        var path: std.ArrayList([]const u8) = .empty;
+        for (doc.libraries) |top| {
+            if (try Search.searchType(arena, top.module, t, &path, 0)) return .{ .top = top.name, .path = try std.mem.join(arena, ".", path.items) };
+        }
+        return null;
+    }
+
+    /// `.file` in `.file(...)`: the init of the type expected there.
+    fn initDefinition(doc: *const Document, arena: Allocator, node: Node.Index) Allocator.Error!?Definition {
+        const name = doc.tree.identifierName(doc.mainToken(node) + 1);
+        const parent = doc.parents[node];
+        const value = if (parent != no_parent and (doc.tag(parent) == .call or doc.tag(parent) == .call_object) and doc.data(parent).lhs == node) parent else node;
+        const t = unwrapOptional(try doc.expectedType(arena, value) orelse return null);
+        const init_member = t.findInit(name) orelse return null;
+        return doc.typePartDefinition(arena, t, "inits", name, init_member.source);
+    }
+
+    /// What `x.name` names when `x` is a type (`T.file`, an init), an opaque
+    /// value (a method, or a field of its value view) or a struct only
+    /// known at run time.
+    const TypePart = struct {
+        type: *const Type,
+        part: union(enum) { init: *const Type.Member, method: *const Type.Member, value_field: *const Type.Field, field: *const Type.Field },
+        name: []const u8,
+    };
+
+    fn typePartAt(doc: *const Document, node: Node.Index) ?TypePart {
+        const base = doc.data(node).lhs;
+        const name = doc.tree.identifierName(doc.data(node).rhs);
+        if (doc.calleeValue(base)) |v| if (v == .type) {
+            return .{ .type = v.type, .part = .{ .init = v.type.findInit(name) orelse return null }, .name = name };
+        };
+        const t = switch (doc.resolvePlace(doc.placeOfExpr(base, 0), 0)) {
+            .type => |t| t,
+            else => return null,
+        };
+        switch (t.kind) {
+            .@"opaque" => |*info| {
+                if (info.findMethod(name)) |m| return .{ .type = t, .part = .{ .method = m }, .name = name };
+                const vt = info.value_type orelse return null;
+                if (vt.kind != .@"struct") return null;
+                for (vt.kind.@"struct") |*f| if (std.mem.eql(u8, f.name, name)) return .{ .type = t, .part = .{ .value_field = f }, .name = name };
+            },
+            .@"struct" => |fields| for (fields) |*f| if (std.mem.eql(u8, f.name, name)) {
+                return .{ .type = t, .part = .{ .field = f }, .name = name };
+            },
+            else => {},
+        }
+        return null;
+    }
+
+    fn typeMemberDefinition(doc: *const Document, arena: Allocator, node: Node.Index) Allocator.Error!?Definition {
+        const found = doc.typePartAt(node) orelse return null;
+        return switch (found.part) {
+            .init => |m| doc.typePartDefinition(arena, found.type, "inits", found.name, m.source),
+            .method => |m| doc.typePartDefinition(arena, found.type, "methods", found.name, m.source),
+            .value_field => |f| doc.typePartDefinition(arena, found.type, "value", found.name, f.source),
+            .field => |f| if (f.source) |s| sourceDefinition(s) else null,
+        };
+    }
+
+    /// Hover text for `x.name` naming a part of a type.
+    fn describeTypePart(doc: *const Document, arena: Allocator, node: Node.Index) Allocator.Error!?[]const u8 {
+        const found = doc.typePartAt(node) orelse return null;
+        var w: std.Io.Writer.Allocating = .init(arena);
+        const out = &w.writer;
+        const doc_text = switch (found.part) {
+            .init, .method => |m| blk: {
+                const is_method = found.part == .method;
+                out.print("```sdn\n({s}) {s}(", .{ if (is_method) "method" else "init", found.name }) catch return error.OutOfMemory;
+                if (m.value == .function) {
+                    const f = m.value.function;
+                    if (f.params) |params| {
+                        // A method's first parameter is the value itself.
+                        const shown = if (is_method and params.len > 0) params[1..] else params;
+                        for (shown, 0..) |p, i| out.print("{s}{s}", .{ if (i == 0) "" else ", ", schema.describe(p) }) catch return error.OutOfMemory;
+                    } else out.writeAll("…") catch return error.OutOfMemory;
+                    out.writeAll(")") catch return error.OutOfMemory;
+                    if (f.returns) |r| out.print(" -> {s}", .{schema.describe(r)}) catch return error.OutOfMemory;
+                } else out.writeAll(")") catch return error.OutOfMemory;
+                break :blk m.doc;
+            },
+            .value_field, .field => |f| blk: {
+                out.print("```sdn\n(field) {s}: {s}", .{ found.name, schema.describe(f.type) }) catch return error.OutOfMemory;
+                break :blk f.doc;
+            },
+        };
+        out.writeAll("\n```") catch return error.OutOfMemory;
+        if (doc_text.len != 0) out.print("\n\n{s}", .{doc_text}) catch return error.OutOfMemory;
+        if (found.type.name.len != 0) out.print("\n\nOf {s}.", .{found.type.name}) catch return error.OutOfMemory;
+        return w.written();
     }
 
     fn findLibraryNamed(doc: *const Document, name: []const u8) ?*const Module {
@@ -1244,7 +1375,9 @@ pub const Document = struct {
                 const from_source = doc.placeOfExpr(value, depth + 1);
                 if (from_source != .none) return from_source;
                 if (doc.result) |result| if (result.declValue(decl)) |v| return placeOfValue(v);
-                return .none;
+                // `.file(...)`: what the init of the expected type returns,
+                // also while the document doesn't parse or evaluate.
+                return doc.initPlace(value);
             },
             else => return place,
         }
@@ -1330,6 +1463,27 @@ pub const Document = struct {
             },
             else => return .none,
         }
+    }
+
+    /// The place of an init call (`.file(...)`, `.default`) from the type
+    /// expected where it stands.
+    fn initPlace(doc: *const Document, node: Node.Index) Place {
+        const literal = switch (doc.tag(node)) {
+            .call, .call_object => doc.data(node).lhs,
+            .enum_literal => node,
+            else => return .none,
+        };
+        if (doc.tag(literal) != .enum_literal) return .none;
+        // Expected types are small; a fixed buffer is enough.
+        var buffer: [16 * 1024]u8 = undefined;
+        var fba: std.heap.FixedBufferAllocator = .init(&buffer);
+        const expected = (doc.expectedType(fba.allocator(), node) catch return .none) orelse return .none;
+        const t = unwrapOptional(expected);
+        const init_member = t.findInit(doc.tree.identifierName(doc.mainToken(literal) + 1)) orelse return .none;
+        return switch (init_member.value) {
+            .function => |f| placeOfType(f.returns orelse return .none),
+            else => |v| placeOfValue(v),
+        };
     }
 
     fn placeOfValue(value: Value) Place {
@@ -2024,6 +2178,102 @@ test "definitions in library files" {
     // The library itself: the file.
     const tools = (try doc.definition(a, std.mem.indexOf(u8, source, "use tools").? + 4)).?.file;
     try testing.expect(tools.location == null);
+}
+
+test "definitions of type members and schema fields" {
+    var std_lib = try stdlib.createStdLibrary(testing.allocator);
+    defer std_lib.deinit(testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const memory: analysis.MemoryFiles = .{ .entries = &.{
+        .{ "./fs.sdn",
+        \\use lib, use types
+        \\Path: lib.opaque{
+        \\  inits{ file: lib.function{ params: [types.string] } },
+        \\  methods{ join: lib.function{ params: [types.string], returns: lib.self } },
+        \\  value: types.struct{ dir: types.string, name: types.string },
+        \\}
+        },
+        .{ "./app.schema.sdn",
+        \\use types, use fs
+        \\out: types.optional(fs.Path)
+        \\window: types.struct{
+        \\  width: types.int,
+        \\} orelse { width: 1 }
+        },
+    } };
+    const source =
+        \\use std.library{ fs: .file("fs.sdn") }
+        \\use std.schema(.file("app.schema.sdn"))
+        \\out: .file("a/b")
+        \\x: out.name
+        \\y: out.join("c")
+        \\window{ width: 2 }
+        \\
+    ;
+    const doc = try Document.init(testing.allocator, source, .{
+        .libraries = &.{.{ .name = "std", .module = &std_lib }},
+        .files = memory.files(),
+    });
+    defer doc.deinit();
+    const at = struct {
+        fn at(text: []const u8, needle: []const u8) usize {
+            return std.mem.indexOf(u8, text, needle).?;
+        }
+    }.at;
+
+    // Inits, methods and value fields: where `lib.opaque` declares them.
+    const init_def = (try doc.definition(a, at(source, "file(\"a/"))).?.file;
+    try testing.expectEqualStrings("./fs.sdn", init_def.path);
+    try testing.expectEqual(@as(u32, 2), init_def.location.?.line);
+    try testing.expectEqual(@as(u32, 9), init_def.location.?.column);
+    const name_def = (try doc.definition(a, at(source, "name\n"))).?.file;
+    try testing.expectEqual(@as(u32, 4), name_def.location.?.line);
+    const join_def = (try doc.definition(a, at(source, "join"))).?.file;
+    try testing.expectEqual(@as(u32, 3), join_def.location.?.line);
+    // Hover shows them too.
+    try testing.expect(std.mem.startsWith(u8, (try doc.hover(a, at(source, "name\n"))).?, "```sdn\n(field) name: a string\n```"));
+    try testing.expect(std.mem.startsWith(u8, (try doc.hover(a, at(source, "join"))).?, "```sdn\n(method) join(a string) -> Path\n```"));
+    // Fields the schema declares, also nested ones.
+    const out_def = (try doc.definition(a, at(source, "out:"))).?.file;
+    try testing.expectEqualStrings("./app.schema.sdn", out_def.path);
+    try testing.expectEqual(@as(u32, 1), out_def.location.?.line);
+    const width_def = (try doc.definition(a, at(source, "width: 2"))).?.file;
+    try testing.expectEqual(@as(u32, 3), width_def.location.?.line);
+
+    // A type implemented in Zig: its place in the generated library.
+    var host = try @import("test_types.zig").Path.module(testing.allocator);
+    defer host.deinit(testing.allocator);
+    const host_source = "use host\na: host.open(.file(\"x\"))\nuse p: host.Path.file(\"y/z\")\nb: p.name\nc: p.join(\"q\")\n";
+    const host_doc = try Document.init(testing.allocator, host_source, .{ .libraries = &.{.{ .name = "host", .module = &host }} });
+    defer host_doc.deinit();
+    const generated = (try host_doc.definition(a, at(host_source, "file(\"x"))).?.generated;
+    try testing.expectEqualStrings("host", generated.library);
+    try testing.expectEqualStrings("Path.inits.file", generated.member);
+    try testing.expectEqualStrings("Path.inits.file", (try host_doc.definition(a, at(host_source, "file(\"y"))).?.generated.member);
+    try testing.expectEqualStrings("Path.value.name", (try host_doc.definition(a, at(host_source, "name"))).?.generated.member);
+    try testing.expectEqualStrings("Path.methods.join", (try host_doc.definition(a, at(host_source, "join"))).?.generated.member);
+    try testing.expect(std.mem.indexOf(u8, (try host_doc.hover(a, at(host_source, "file(\"y"))).?, "(init) file(a string) -> Path") != null);
+    // The generated library knows those positions.
+    const text = try @import("libgen.zig").generate(a, "host", &host);
+    for ([_][]const u8{ "Path.inits.file", "Path.value.name", "Path.methods.join" }) |path| try testing.expect(text.find(path) != null);
+}
+
+test "completion after an init call while typing" {
+    var host = try @import("test_types.zig").Path.module(testing.allocator);
+    defer host.deinit(testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const S: Type = .@"struct"("", &.{.{ .name = "out", .type = &@import("test_types.zig").Path.path_type }});
+    // `out.` doesn't parse yet: the type comes from the schema and the init.
+    const source = "use host\nout: .file(\"a/b\")\nx: out.\n";
+    const doc = try Document.init(testing.allocator, source, .{ .libraries = &.{.{ .name = "host", .module = &host }}, .schema = &S });
+    defer doc.deinit();
+    var labels: std.ArrayList(u8) = .empty;
+    for (try doc.completions(a, std.mem.indexOf(u8, source, "out.").? + 4)) |item| try labels.print(a, "{s} ", .{item.label});
+    try testing.expectEqualStrings("join dir name keys values fields ", labels.items);
 }
 
 test "paths to names anywhere" {

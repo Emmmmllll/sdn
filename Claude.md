@@ -109,6 +109,21 @@ library, CLI (`sdn`), formatter and (later) language server in Zig 0.17.
   `.file(...)` right away while evaluating (`Eval.Options.expected`,
   `analysis.Options.expected`), so `"$out.dir"` works. Inits the type
   doesn't have stay pending there (Zig decl literals resolve later).
+- Declaration sites: `Type.Member.source` and `Type.Field.source`
+  (`Type.Source{ path, line, column, end_column }`), set when schema files
+  (`schema.annotateFields`, following `types.struct{}`, `optional(...)`,
+  `orelse`, `use` aliases) and library files (`lib.opaque` inits, methods,
+  value fields) are loaded. Go to definition uses them for `.file`,
+  `x.method`, `x.field` (value view), `T.file` and document fields declared
+  by the schema; types without a file jump into the generated library
+  (`libgen` positions `Path.inits.file`, `Path.methods.join`,
+  `Path.value.dir`).
+- Hover on `x.dir`, `x.join`, `T.file` shows the field/method/init with
+  its type and doc (`ide.typePartAt`, shared with go to definition).
+- A runner's description files opened in the editor get the runner's
+  libraries (`Server.runnerDescribing`), so `use fs` in its schema works.
+- While a document doesn't parse, `x.` after `x: .file(...)` completes from
+  the expected type's init result type (`ide.initPlace`).
 - The schema check checks values only known at run time by their type
   (`expected an integer, found a string (known when the program runs)`).
 - Functions with declared `params` get their argument count checked by

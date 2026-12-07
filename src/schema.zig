@@ -436,7 +436,79 @@ pub fn load(
     }
     const result = try Eval.evaluate(arena, tree, sema, .{ .libraries = libraries });
     if (result.errors.len != 0) return fail(arena, tree, name, result.errors[0].token, result.errors[0].message, message);
-    return fromDocument(arena, result.value, message);
+    const t = try fromDocument(arena, result.value, message);
+    // Where the fields are declared, for go to definition.
+    try annotateFields(arena, tree, sema, tree.rootItems(), t.kind.@"struct", name, 0);
+    return t;
+}
+
+/// The source location of `token` in the file `path`.
+pub fn sourceOf(arena: Allocator, tree: *const Ast, token: Ast.TokenIndex, path: []const u8) Allocator.Error!*const Type.Source {
+    const loc = tree.tokenLocation(token);
+    const source = try arena.create(Type.Source);
+    source.* = .{ .path = path, .line = loc.line, .column = loc.column, .end_column = loc.column + @as(u32, @intCast(tree.tokenSlice(token).len)) };
+    return source;
+}
+
+/// Records where the `fields` are declared: the field nodes in `items` with
+/// the same names. Follows the type expressions into nested structs
+/// (`types.struct{ ... }`, `types.optional(...)`, `T orelse x`, and names
+/// bound with `use`).
+pub fn annotateFields(
+    arena: Allocator,
+    tree: *const Ast,
+    sema: *const Sema,
+    items: []const Ast.Node.Index,
+    fields: []const Type.Field,
+    path: []const u8,
+    depth: usize,
+) Allocator.Error!void {
+    if (depth > 16) return;
+    const tags = tree.nodes.items(.tag);
+    const datas = tree.nodes.items(.data);
+    const main_tokens = tree.nodes.items(.main_token);
+    for (items) |item| {
+        if (tags[item] != .field) continue;
+        const name = tree.identifierName(main_tokens[item]);
+        const field: *Type.Field = for (fields) |*f| {
+            if (std.mem.eql(u8, f.name, name)) break @constCast(f);
+        } else continue;
+        if (field.source == null) field.source = try sourceOf(arena, tree, main_tokens[item], path);
+        // Nested fields.
+        var t = field.type;
+        while (true) switch (t.kind) {
+            .optional, .list, .map => |child| t = child,
+            else => break,
+        };
+        const nested = switch (t.kind) {
+            .@"struct", .@"union" => |f| f,
+            else => continue,
+        };
+        const object = typeObjectNode(tree, sema, datas[item].lhs, 0) orelse continue;
+        try annotateFields(arena, tree, sema, tree.containerItems(object), nested, path, depth + 1);
+    }
+}
+
+/// The object literal that declares the fields of the type expression
+/// `node`, e.g. `{ ... }` in `types.optional(types.struct{ ... }) orelse x`.
+pub fn typeObjectNode(tree: *const Ast, sema: *const Sema, node: Ast.Node.Index, depth: usize) ?Ast.Node.Index {
+    if (depth > 16 or node == 0) return null;
+    const tags = tree.nodes.items(.tag);
+    const data = tree.nodes.items(.data)[node];
+    return switch (tags[node]) {
+        .call_object => if (tags[data.rhs] == .object) data.rhs else null,
+        .call => blk: {
+            const call = tree.extraData(data.rhs, Ast.Node.Call);
+            const args = tree.extraRange(call.args_start, call.args_end);
+            break :blk if (args.len == 1) typeObjectNode(tree, sema, args[0], depth + 1) else null;
+        },
+        .binary, .grouped_expression, .use_expr => typeObjectNode(tree, sema, data.lhs, depth + 1),
+        .identifier, .field_access => switch (sema.targets[node]) {
+            .use, .field => |decl| typeObjectNode(tree, sema, tree.nodes.items(.data)[decl].lhs, depth + 1),
+            else => null,
+        },
+        else => null,
+    };
 }
 
 fn fail(arena: Allocator, tree: *const Ast, name: []const u8, token: Ast.TokenIndex, text: []const u8, message: *[]const u8) (Allocator.Error || error{InvalidSchema}) {

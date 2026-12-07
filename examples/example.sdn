@@ -1,0 +1,6 @@
+
+name: "Name",
+greeting: "Hello",
+out: .file("out.txt"),
+
+use out.dir
