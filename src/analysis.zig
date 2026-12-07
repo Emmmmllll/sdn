@@ -268,7 +268,7 @@ const Config = struct {
             switch (kind) {
                 .schema => {
                     if (c.options.schema != null or c.options.ignore_document_schema) continue;
-                    c.schema = try c.loadSchema(name_token, value.decl_call.args[0].string);
+                    c.schema = try c.loadSchema(name_token, schema.sourcePath(value) orelse continue);
                 },
                 .library => {
                     if (c.options.ignore_document_libraries) continue;
@@ -279,7 +279,7 @@ const Config = struct {
                             try c.fail(token, "the library '{s}' is already configured", .{library.name});
                             continue;
                         }
-                        const loaded = try c.loadLibrary(token, library.value.decl_call.args[0].string) orelse continue;
+                        const loaded = try c.loadLibrary(token, schema.sourcePath(library.value) orelse continue) orelse continue;
                         try c.libraries.append(c.arena, .{ .name = library.name, .module = loaded });
                     }
                 },

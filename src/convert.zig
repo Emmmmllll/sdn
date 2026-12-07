@@ -13,7 +13,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
-const Value = @import("Value.zig").Value;
+const value_types = @import("Value.zig");
+const Value = value_types.Value;
 const Token = @import("Tokenizer.zig").Token;
 const Ast = @import("Ast.zig");
 
@@ -67,14 +68,14 @@ pub const WriteError = Writer.Error || Allocator.Error || error{Unsupported};
 
 /// Writes `value` as a document in `format`.
 pub fn write(format: Format, value: Value, w: *Writer, report: *Report) WriteError!void {
-    const root = value.resolved();
+    const root = try viewOpaques(report, value);
     // A value that only the program can compute means the output would be
     // incomplete.
     var path: std.ArrayList(Ast.PathSegment) = .empty;
     if (try findUnknown(report.arena, root, &path)) {
         var text: Writer.Allocating = .init(report.arena);
         Ast.formatPath(path.items, &text.writer) catch return error.OutOfMemory;
-        return report.fail("'{s}' is only known when the program runs (a library function without `run`)", .{text.written()});
+        return report.fail("'{s}' is only known when the program runs (a library function without `is`)", .{text.written()});
     }
     if (skipReason(format, root)) |reason| return report.fail("the document is {s}: {s}", .{ root.kindName(), reason });
     var out: Out = .{ .format = format, .w = w, .report = report };
@@ -94,6 +95,33 @@ pub fn write(format: Format, value: Value, w: *Writer, report: *Report) WriteErr
     }
     try out.value(root, 0);
     try w.writeByte('\n');
+}
+
+/// `value` with opaque values replaced by their value views. Opaque values
+/// without one stay and are skipped later.
+fn viewOpaques(report: *Report, value: Value) WriteError!Value {
+    const v = value.resolved();
+    switch (v) {
+        .@"opaque" => |o| {
+            var ctx: value_types.Context = .{ .arena = report.arena };
+            const view = o.view(&ctx) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.CallFailed => return report.fail("{s}", .{ctx.message orelse "the value view failed"}),
+            };
+            return if (view) |plain| viewOpaques(report, plain) else v;
+        },
+        .list => |items| {
+            const out = try report.arena.alloc(Value, items.len);
+            for (items, out) |item, *o| o.* = try viewOpaques(report, item);
+            return .{ .list = out };
+        },
+        .object => |fields| {
+            const out = try report.arena.dupe(Value.Field, fields);
+            for (out) |*f| f.value = try viewOpaques(report, f.value);
+            return .{ .object = out };
+        },
+        else => return v,
+    }
 }
 
 /// Whether `value` contains an unknown value; `path` leads to it.
@@ -120,7 +148,8 @@ fn skipReason(format: Format, value: Value) ?[]const u8 {
     return switch (value) {
         .function => "a function cannot be converted",
         .unit => "a unit cannot be converted",
-        .decl_call => "a decl literal call needs a target type (use sdn.eval)",
+        .init_call => "an init call like `.file(...)` needs a known type (a schema or sdn.eval)",
+        .@"opaque" => "an opaque value without a value view cannot be converted",
         .type, .field_type => "a type cannot be converted",
         .unknown => unreachable,
         .module => "a library without its own value cannot be converted",
@@ -220,7 +249,7 @@ const Out = struct {
             },
             .list => |items| try out.writeList(items, depth),
             .object => |fields| try out.writeObject(fields, depth),
-            .function, .module, .unit, .decl_call, .type, .field_type, .unknown => unreachable,
+            .function, .module, .unit, .init_call, .@"opaque", .type, .field_type, .unknown => unreachable,
         }
     }
 

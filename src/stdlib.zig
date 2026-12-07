@@ -94,14 +94,10 @@ fn checkLibrary(ctx: *Context, args: []const Value) Error!Value {
     return args[0];
 }
 
-/// The path in `.file("path")`.
+/// The path in `.file("path")` (a `DataSource`).
 pub fn fileOf(ctx: *Context, value: Value, what: []const u8) Error![]const u8 {
-    if (value == .decl_call and std.mem.eql(u8, value.decl_call.name, "file") and
-        value.decl_call.args.len == 1 and value.decl_call.args[0] == .string)
-    {
-        return value.decl_call.args[0].string;
-    }
-    return ctx.fail("'{s}' must be .file(\"path\"), found {s}", .{ what, value.kindName() });
+    return schema.sourcePath(value) orelse
+        ctx.fail("'{s}' must be .file(\"path\"), found {s}", .{ what, value.kindName() });
 }
 
 fn pow(ctx: *Context, args: []const Value) Error!Value {

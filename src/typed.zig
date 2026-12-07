@@ -24,7 +24,8 @@ const Eval = @import("Eval.zig");
 const analysis = @import("analysis.zig");
 const Module = @import("Module.zig");
 const stdlib = @import("stdlib.zig");
-const Value = @import("Value.zig").Value;
+const value_types = @import("Value.zig");
+const Value = value_types.Value;
 
 pub const Options = struct {
     /// Provide the default `std` library. A library named "std" in
@@ -200,8 +201,17 @@ const Converter = struct {
 
     fn convert(c: *Converter, comptime T: type, raw: Value) ConvertError!T {
         const value = raw.resolved();
-        if (value == .unknown) return c.fail("the value is only known when the program runs (a library function without `run`)", .{});
+        if (value == .unknown) return c.fail("the value is only known when the program runs (a library function without `is`)", .{});
         if (T == Value) return c.dupeValue(value);
+        // Other Zig types get the value view of an opaque value.
+        if (value == .@"opaque") {
+            var ctx: value_types.Context = .{ .arena = c.arena };
+            const view = value.@"opaque".view(&ctx) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.CallFailed => return c.fail("{s}", .{ctx.message orelse "the value view failed"}),
+            };
+            return c.convert(T, view orelse return c.fail("{s} has no value", .{value.kindName()}));
+        }
         if (T == Value.Quantity) {
             if (value != .quantity) return c.mismatch("a quantity", value);
             return value.quantity;
@@ -229,7 +239,7 @@ const Converter = struct {
             .@"enum" => |info| {
                 const name = switch (value) {
                     .enum_literal, .string => |s| s,
-                    .decl_call => |call| return try c.callDecl(T, info.decl_names, call.*),
+                    .init_call => |call| return try c.callDecl(T, info.decl_names, call.*),
                     else => return c.mismatch("an enum literal", value),
                 };
                 if (std.meta.stringToEnum(T, name)) |tag| return tag;
@@ -241,7 +251,7 @@ const Converter = struct {
                 .list => |items| if (info.is_tuple) c.convertTuple(T, info, items) else c.mismatch("an object", value),
                 .enum_literal => |name| try c.declValue(T, info.decl_names, name) orelse
                     c.fail("{s} has no declaration '{s}' of its own type", .{ @typeName(T), name }),
-                .decl_call => |call| c.callDecl(T, info.decl_names, call.*),
+                .init_call => |call| c.callDecl(T, info.decl_names, call.*),
                 else => c.mismatch(if (info.is_tuple) "a list" else "an object", value),
             },
             .@"union" => |info| {
@@ -255,7 +265,7 @@ const Converter = struct {
                         break :blk try c.declValue(T, info.decl_names, name) orelse
                             c.fail("{s} has no field without payload named '{s}'", .{ @typeName(T), name });
                     },
-                    .decl_call => |call| c.callDecl(T, info.decl_names, call.*),
+                    .init_call => |call| c.callDecl(T, info.decl_names, call.*),
                     else => c.mismatch("an object with one field", value),
                 };
             },
@@ -374,7 +384,7 @@ const Converter = struct {
     }
 
     /// Calls `T.name(args)` for a decl literal call.
-    fn callDecl(c: *Converter, comptime T: type, comptime decl_names: []const [:0]const u8, call: Value.DeclCall) ConvertError!T {
+    fn callDecl(c: *Converter, comptime T: type, comptime decl_names: []const [:0]const u8, call: Value.InitCall) ConvertError!T {
         inline for (decl_names) |decl| {
             const F = @TypeOf(@field(T, decl));
             if (comptime returnsSelf(T, F)) {
@@ -427,12 +437,12 @@ const Converter = struct {
                 for (fields, copy) |f, *out| out.* = .{ .name = try c.arena.dupe(u8, f.name), .value = try c.dupeValue(f.value) };
                 break :blk .{ .object = copy };
             },
-            .decl_call => |call| blk: {
-                const copy = try c.arena.create(Value.DeclCall);
+            .init_call => |call| blk: {
+                const copy = try c.arena.create(Value.InitCall);
                 const args = try c.arena.alloc(Value, call.args.len);
                 for (call.args, args) |arg, *out| out.* = try c.dupeValue(arg);
                 copy.* = .{ .name = try c.arena.dupe(u8, call.name), .args = args };
-                break :blk .{ .decl_call = copy };
+                break :blk .{ .init_call = copy };
             },
             else => value,
         };

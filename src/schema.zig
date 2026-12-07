@@ -285,19 +285,98 @@ pub fn describe(t: *const Type) []const u8 {
         .type => "a type",
         .nothing => "nothing",
         .function => "a function",
-        .decl => "a decl literal call",
+        .@"opaque" => "an opaque value",
         .map => "an object",
     };
 }
 
-/// `.file("path")`: where data comes from.
-pub const data_source: Type = .{
-    .name = "DataSource",
-    .doc = "Where data comes from: `.file(\"path\")`.",
-    .kind = .{ .decl = .{ .options = &.{
-        .{ .name = "file", .params = &.{&.string}, .doc = "A file, relative to the document that names it." },
-    } } },
-};
+/// `.file("path")`: where data comes from. An opaque type; its value is
+/// the path.
+pub const data_source: Type = .@"opaque"(
+    "DataSource",
+    "Where data comes from: `.file(\"path\")`.",
+    &.{.{ .name = "file", .value = .{ .function = &file_fn }, .doc = "`.file(\"path\")`: a file, relative to the document that names it." }},
+    .{ .value = sourceView, .value_type = &.string },
+);
+
+const file_fn: value_types.Function = .{ .call = makeFile, .params = &.{&.string}, .returns = &data_source };
+
+const Source = struct { path: []const u8 };
+
+fn makeFile(ctx: *Context, args: []const Value) Error!Value {
+    const path = try ctx.expectSingleArg([]const u8, args);
+    const source = try ctx.arena.create(Source);
+    source.* = .{ .path = path };
+    const o = try ctx.arena.create(value_types.Opaque);
+    o.* = .{ .type = &data_source, .userdata = source };
+    return .{ .@"opaque" = o };
+}
+
+fn sourceView(_: *Context, self: *const value_types.Opaque) Error!Value {
+    const source: *const Source = @ptrCast(@alignCast(self.userdata.?));
+    return .{ .string = source.path };
+}
+
+/// The path of a `DataSource` value, or null if `value` isn't one.
+pub fn sourcePath(value: Value) ?[]const u8 {
+    const v = value.resolved();
+    if (v != .@"opaque" or v.@"opaque".type != &data_source) return null;
+    const source: *const Source = @ptrCast(@alignCast(v.@"opaque".userdata.?));
+    return source.path;
+}
+
+/// Resolves pending inits in `value` against `t`, also inside lists,
+/// objects and optionals: `{ a: .file("x") }` for `map(DataSource)`.
+/// Everything else is left for the check.
+pub fn resolveInits(ctx: *Context, value: Value, t: *const Type) Error!Value {
+    if (try resolveInit(ctx, value, t)) |created| return created;
+    const v = value.resolved();
+    switch (t.kind) {
+        .optional => |inner| return if (v == .null) v else resolveInits(ctx, v, inner),
+        .list => |item| if (v == .list) {
+            const items = try ctx.arena.alloc(Value, v.list.len);
+            for (v.list, items) |x, *out| out.* = try resolveInits(ctx, x, item);
+            return .{ .list = items };
+        },
+        .map => |item| if (v == .object) {
+            const fields = try ctx.arena.dupe(Value.Field, v.object);
+            for (fields) |*f| f.value = try resolveInits(ctx, f.value, item);
+            return .{ .object = fields };
+        },
+        .@"struct" => |struct_fields| if (v == .object) {
+            const fields = try ctx.arena.dupe(Value.Field, v.object);
+            for (fields) |*f| for (struct_fields) |sf| {
+                if (std.mem.eql(u8, sf.name, f.name)) f.value = try resolveInits(ctx, f.value, sf.type);
+            };
+            return .{ .object = fields };
+        },
+        else => {},
+    }
+    return value;
+}
+
+/// Resolves `.name(args)` or `.name` against the inits of `t` (or of the
+/// type inside an optional). Returns null if `value` isn't one of those or
+/// `t` has no such init; a failing init call fails.
+pub fn resolveInit(ctx: *Context, value: Value, t: *const Type) Error!?Value {
+    const name, const args: ?[]const Value = switch (value) {
+        .init_call => |call| .{ call.name, call.args },
+        .enum_literal => |name| .{ name, null },
+        else => return null,
+    };
+    var target = t;
+    while (target.kind == .optional) target = target.kind.optional;
+    const init = target.findInit(name) orelse {
+        // An enum literal may be a value of an enum type instead.
+        if (args == null) return null;
+        return ctx.fail("{s} has no init '{s}'", .{ describe(target), name });
+    };
+    if (init.value == .function) {
+        return try ctx.callFunction(init.value.function, args orelse &.{});
+    }
+    if (args != null) return ctx.fail("'{s}' of {s} is a constant, not a function", .{ name, describe(target) });
+    return init.value;
+}
 
 // ---------------------------------------------------------------------------
 // Schema files
@@ -390,9 +469,21 @@ const Checker = struct {
     }
 
     fn check(c: *Checker, raw: Value, t: *const Type) Allocator.Error!Value {
-        const v = raw.resolved();
+        var v = raw.resolved();
         // Only known when the program runs: nothing to check yet.
         if (v == .unknown) return v;
+        // `.file("x")` meets its type here.
+        if (v == .init_call or v == .enum_literal) {
+            var ctx: Context = .{ .arena = c.arena };
+            const created = resolveInit(&ctx, v, t) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.CallFailed => {
+                    try c.issue("{s}", .{ctx.message orelse "the init failed"});
+                    return v;
+                },
+            };
+            if (created) |new| v = new.resolved();
+        }
         switch (t.kind) {
             .any => return v,
             .bool => return if (v == .bool) v else c.mismatch(t, v),
@@ -519,28 +610,13 @@ const Checker = struct {
                 return v;
             },
             .nothing => return .null,
-            .decl => |d| {
-                if (v == .decl_call) for (d.options) |option| {
-                    if (!std.mem.eql(u8, option.name, v.decl_call.name)) continue;
-                    const args = v.decl_call.args;
-                    const count_ok = if (option.variadic) args.len + 1 >= option.params.len else args.len == option.params.len;
-                    if (!count_ok) {
-                        try c.issue("'.{s}' expects {d} argument(s), found {d}", .{ option.name, option.params.len, args.len });
-                        return v;
-                    }
-                    for (args, 0..) |arg, i| {
-                        const param = option.params[@min(i, option.params.len - 1)];
-                        try c.path.append(c.arena, .{ .index = i });
-                        _ = try c.check(arg, param);
-                        _ = c.path.pop();
-                    }
+            .@"opaque" => {
+                if (v == .@"opaque" and v.@"opaque".type == t) return v;
+                if (v == .init_call) {
+                    try c.issue("{s} has no init '{s}'", .{ describe(t), v.init_call.name });
                     return v;
-                };
-                if (d.other) |other| return c.check(v, other);
-                var names: std.Io.Writer.Allocating = .init(c.arena);
-                for (d.options, 0..) |option, i| names.writer.print("{s}.{s}(...)", .{ if (i == 0) "" else " or ", option.name }) catch return error.OutOfMemory;
-                try c.issue("expected {s}, found {s}", .{ names.written(), v.kindName() });
-                return v;
+                }
+                return c.mismatch(t, v);
             },
             .map => |element| {
                 if (v != .object) return c.mismatch(t, v);
@@ -742,6 +818,28 @@ test "field defaults" {
     try testing.expectEqualStrings("s.sdn:1:15: 'x': union fields can't have defaults", message);
     // `orelse` on values keeps its meaning.
     _ = try env.schema("use types, use fallback: null orelse types.int, a: fallback");
+}
+
+test "inits meet their type in the check" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const s = try env.schema("use types\nsrc: types.DataSource\nmore: types.map(types.DataSource)");
+    // `.file(...)` becomes a DataSource; its value view is the path.
+    try testing.expectEqualStrings(
+        \\{
+        \\  "src": "a.c",
+        \\  "more": {
+        \\    "b": "b.c"
+        \\  }
+        \\}
+        \\
+    , try env.checkSource(s, "src: .file(\"a.c\"), more{ b: .file(\"b.c\") }"));
+    try testing.expectEqualStrings(
+        \\src: DataSource has no init 'dir'
+        \\more.b: expected DataSource, found a string
+        \\
+    , try env.checkSource(s, "src: .dir(\"a\"), more{ b: \"b.c\" }"));
 }
 
 test "function types" {

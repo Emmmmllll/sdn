@@ -250,7 +250,8 @@ const Generator = struct {
             .type => |t| try g.typeExpr(t, depth),
             .field_type => |f| try g.fieldType(f, depth),
             .module => try out.writeAll("null // a library"),
-            .decl_call => |call| {
+            .@"opaque" => |o| try out.print("null // {s}", .{o.type.name}),
+            .init_call => |call| {
                 try out.print(".{s}(", .{call.name});
                 for (call.args, 0..) |arg, i| {
                     if (i != 0) try out.writeAll(", ");
@@ -361,11 +362,9 @@ const Generator = struct {
                 }
                 try out.writeAll("}");
             },
-            .decl => |d| {
-                // Without a name there is no `types` expression for it.
-                try out.writeAll("types.any // ");
-                for (d.options, 0..) |option, i| try out.print("{s}.{s}(...)", .{ if (i == 0) "" else " or ", option.name });
-            },
+            // Declaring opaque types in library files comes with runner
+            // descriptions.
+            .@"opaque" => try out.print("types.any // {s}", .{if (t.name.len != 0) t.name else "an opaque type"}),
         }
     }
 };

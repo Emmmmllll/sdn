@@ -20,10 +20,12 @@ pub const Value = union(enum) {
     function: *const Function,
     module: *const Module,
     unit: *const Unit,
-    /// `.name(args)` or `.name{ ... }`: a call of a decl literal. It is
-    /// resolved when the value is converted into a Zig type that has a
-    /// function `name` (see `sdn.eval`).
-    decl_call: *const DeclCall,
+    /// `.name(args)` or `.name{ ... }` where the type isn't known yet: a
+    /// call of the init `name` of the type the value meets later (a
+    /// function parameter, the schema, or a Zig type in `sdn.eval`).
+    init_call: *const InitCall,
+    /// A value of an opaque type, created by a Zig library.
+    @"opaque": *const Opaque,
     /// A type from the `types` library, used by schemas.
     type: *const Type,
     /// `T orelse default` in a schema: the type of a struct field and the
@@ -33,7 +35,7 @@ pub const Value = union(enum) {
     /// the result of a library function declared without `is`.
     unknown: *const Type,
 
-    pub const DeclCall = struct {
+    pub const InitCall = struct {
         name: []const u8,
         args: []const Value,
     };
@@ -78,7 +80,8 @@ pub const Value = union(enum) {
             .function => "a function",
             .module => "a module",
             .unit => "a unit",
-            .decl_call => "a decl literal call",
+            .init_call => "an init call without a known type",
+            .@"opaque" => |o| if (o.type.name.len != 0) o.type.name else "an opaque value",
             .type => "a type",
             .field_type => "a type with a default",
             .unknown => "a value only known at run time",
@@ -112,6 +115,22 @@ pub const Type = struct {
     doc: []const u8 = "",
     /// The name of a named type like `DataSource`, used in messages.
     name: []const u8 = "",
+    /// Ways to create a value of this type, used like Zig's decl literals:
+    /// `.file("x")` where the type is expected, or `T.file("x")`. A function
+    /// is called with the arguments; another value is a constant (`.default`).
+    inits: []const Member = &.{},
+
+    /// An init or a method.
+    pub const Member = struct {
+        name: []const u8,
+        value: Value,
+        doc: []const u8 = "",
+    };
+
+    pub fn findInit(t: *const Type, name: []const u8) ?*const Member {
+        for (t.inits) |*init| if (std.mem.eql(u8, init.name, name)) return init;
+        return null;
+    }
 
     pub const any: Type = .{ .kind = .any };
     pub const nothing: Type = .{ .kind = .nothing };
@@ -163,7 +182,9 @@ pub const Type = struct {
     pub const IntConstraints = struct { min: ?i64 = null, max: ?i64 = null };
     pub const QuantityOptions = struct { dimension: ?[]const u8 = null, unit: ?*const Unit = null };
     pub const FunctionOptions = struct { params: ?[]const *const Type = null, returns: ?*const Type = null };
-    pub const StructOptions = struct { fields: []const Field, decls: []const DeclOption };
+    pub fn @"opaque"(name: []const u8, doc: []const u8, inits: []const Member, behavior: Opaque.Info) Type {
+        return .{ .kind = .{ .@"opaque" = behavior }, .name = name, .doc = doc, .inits = inits };
+    }
     pub const Kind = union(enum) {
         any,
         bool,
@@ -181,9 +202,8 @@ pub const Type = struct {
         @"union": []const Field,
         quantity: QuantityOptions,
         void,
-        /// One of the decl literal calls in `options` (like `.file("x")`),
-        /// or else a value of `other`.
-        decl: struct { options: []const DeclOption, other: ?*const Type = null },
+        /// Values created by a Zig library; see `Opaque`.
+        @"opaque": Opaque.Info,
         /// An object with any field names whose values have this type.
         map: *const Type,
         /// A type, e.g. `types.string` (for `types.list(T)` and friends).
@@ -195,20 +215,48 @@ pub const Type = struct {
         function: FunctionOptions,
     };
 
-    pub const DeclOption = struct {
-        name: []const u8,
-        params: []const *const Type = &.{},
-        /// Any number of arguments of the last parameter type.
-        variadic: bool = false,
-        doc: []const u8 = "",
-    };
-
     pub const Field = struct {
         name: []const u8,
         type: *const Type,
         default: ?*const Value = null,
         doc: []const u8 = "",
     };
+};
+
+/// A value of an opaque type: data only the Zig library that created it can
+/// read. Documents use it through the type's methods, its value view
+/// (`p.name` reads `name` from the value) and its string format (`"$p"`).
+pub const Opaque = struct {
+    type: *const Type,
+    userdata: ?*anyopaque = null,
+
+    pub const Info = struct {
+        /// Called with the receiver as the first argument: `p.join("x")`.
+        methods: []const Type.Member = &.{},
+        /// How the value looks as plain data: for field access, output,
+        /// `==` and sorting. Without it, the value can't be used as data.
+        value: ?*const fn (ctx: *Context, self: *const Opaque) Error!Value = null,
+        /// The type of what `value` returns, so editors and checks know it
+        /// without calling `value`.
+        value_type: ?*const Type = null,
+        /// The text for `"$p"`. Without it, the value view is used.
+        format: ?*const fn (ctx: *Context, self: *const Opaque) Error![]const u8 = null,
+
+        pub fn findMethod(self: *const Info, name: []const u8) ?*const Type.Member {
+            for (self.methods) |*m| if (std.mem.eql(u8, m.name, name)) return m;
+            return null;
+        }
+    };
+
+    pub fn info(o: *const Opaque) *const Info {
+        return &o.type.kind.@"opaque";
+    }
+
+    /// The value view, or null if the type has none.
+    pub fn view(o: *const Opaque, ctx: *Context) Error!?Value {
+        const get = o.info().value orelse return null;
+        return try get(ctx, o);
+    }
 };
 
 /// A function implemented in Zig.

@@ -73,9 +73,33 @@ library, CLI (`sdn`), formatter and (later) language server in Zig 0.17.
 - `f{ ... }` is shorthand for `f({ ... })`.
 - `if (cond) a else b`. Both branches are required.
 - `switch (x) { .a, .b => v, else => v }`. The subject is in parentheses.
-- Decl literals like Zig's: when the expected type is known, `.name`,
-  `.init()` and `.init{ ... }` resolve against that type. `.name` is
-  parsed as an enum/decl literal and the postfix call applies to it.
+- Inits (like Zig's decl literals): `.name`, `.name(args)` and
+  `.name{ ... }` resolve against the type they meet: `Type.inits` (a
+  function is called, another value is a constant). Until then
+  `.name(args)` is a pending `Value.init_call`. They are resolved at
+  function arguments with declared parameter types (also inside lists,
+  maps, structs: `schema.resolveInits`), in the schema check, and in
+  `sdn.eval(T)` (via Zig's `T.name`). Explicitly: `T.name(args)`, since
+  inits are members of the type value (`host.Path.file("x")`).
+
+### Types with behavior: opaque types
+- Only Zig libraries define them (`Type.@"opaque"(name, doc, inits,
+  .{ methods, value, value_type, format })`); SDN code uses objects.
+  Values are `Value.@"opaque"` = `Opaque{ type, userdata }`.
+- Methods (only opaque types): `p.join("x")` calls the method with the
+  receiver first. Any other `p.x` reads `x` from the value view
+  (`Info.value`); `value_type` declares its type so editors and checks
+  don't need to call it (`unknown` values use it: `u.name` is an unknown
+  string).
+- `"$p"` uses `format`, else the value view. `==`, `switch` and sorting
+  compare value views. JSON/ZON and `sdn.eval` into non-`Value` Zig types
+  get the value view; without one, the value can't be converted.
+- `DataSource` is the first opaque type: init `file(path)`, value view the
+  path (`schema.sourcePath`).
+- Library files can't declare opaque types yet; that comes with runner
+  descriptions (a runner's types must appear in its generated files).
+- Functions with declared `params` get their argument count checked by
+  the evaluator (so native functions can index `args` safely).
 
 ### Lambdas and methods
 - `[x] => expr`, `[x, y] => expr`, `[] => expr`; `args => expr` gets all
@@ -180,7 +204,7 @@ src/
 - Decl literals like Zig: `.name` is `T.name` (a constant of type `T`),
   `.name(args)` / `.name{ ... }` call `T.name`, which returns `T` or `!T`.
   An `std.mem.Allocator` parameter gets the result's arena. Without a target
-  type, `.name(args)` evaluates to a `decl_call` value.
+  type, `.name(args)` evaluates to an `init_call` value.
 - Integers (`i64`) and floats (`f64`) are separate. Quantities keep their unit;
   conversion comes later via schemas that define the target type.
 - Importing other files will be done by host functions, so the host decides
@@ -214,8 +238,8 @@ src/
 - Types: `any bool string int float number void`, `list(T)`, `optional(T)`,
   `map(T)` (any field names), `enum(.a, .b)`, `struct{ ... }`,
   `union{ a: T, b: types.void }`, `quantity{ unit: ..., dimension: "..." }`,
-  `function{ params, returns }`, and the named decl-literal type
-  `DataSource` (`.file("path")`).
+  `function{ params, returns }`, and the opaque type `DataSource`
+  (`.file("path")`).
 - `types.type`: the value must be a type (parameters of `list`, `map`,
   `optional`, `lib.function`'s `params`/`returns`).
 - `types.nothing`: a function returning nothing (`std.schema`, `std.library`, or a library
@@ -331,9 +355,11 @@ os: lib.module{ value: "linux", members{ theme: "dark" } }
   the last `use x` import, else before the first `use` directive, else after
   the `//!` comments. Root `use` aliases count too: `use math: std.math`
   offers `math.max`.
-- Hover on enum and decl literals (`.safe`, `.file(...)`)
-  shows the form and doc from the expected type; arguments of decl literal
-  calls get the form's parameter types.
+- Hover on enum literals and inits (`.safe`, `.file(...)`) shows the init
+  and doc from the expected type; arguments of init calls get the init's
+  parameter types. Expected types offer their inits as completions; opaque
+  values (also unknown ones, and results of declared functions) complete
+  methods plus the fields of `value_type`.
 - Functions and struct fields are inserted as snippets with the closing
   bracket and the cursor inside: `std.math.max($0)`, `lib.function{$0}`.
 - Expected types also come from function parameters: inside

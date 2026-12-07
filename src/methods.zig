@@ -58,6 +58,36 @@ pub fn bind(arena: Allocator, method: *const Method, receiver: Value) Allocator.
     return .{ .function = function };
 }
 
+/// A method of an opaque type with its receiver bound: `p.join("x")` calls
+/// `join(p, "x")`.
+pub fn bindFirst(arena: Allocator, function: *const Function, receiver: Value) Allocator.Error!Value {
+    const bound = try arena.create(BoundFirst);
+    bound.* = .{ .function = function, .receiver = receiver };
+    const result = try arena.create(Function);
+    result.* = .{
+        .call = callBoundFirst,
+        .userdata = bound,
+        .params = if (function.params) |params| (if (params.len > 0) params[1..] else params) else null,
+        .returns = function.returns,
+        .doc = function.doc,
+        .accepts_unknown = function.accepts_unknown,
+    };
+    return .{ .function = result };
+}
+
+const BoundFirst = struct {
+    function: *const Function,
+    receiver: Value,
+};
+
+fn callBoundFirst(ctx: *Context, args: []const Value) Error!Value {
+    const bound: *const BoundFirst = @ptrCast(@alignCast(ctx.userdata.?));
+    const with_receiver = try ctx.arena.alloc(Value, args.len + 1);
+    with_receiver[0] = bound.receiver;
+    @memcpy(with_receiver[1..], args);
+    return ctx.callFunction(bound.function, with_receiver);
+}
+
 const Bound = struct {
     method: *const Method,
     receiver: Value,

@@ -432,7 +432,7 @@ const Evaluator = struct {
             },
             .switch_expr => {
                 const sw = e.tree.extraData(d.rhs, Node.Switch);
-                const subject = try e.evalValue(d.lhs);
+                const subject = try e.plain(try e.evalValue(d.lhs), main_token);
                 if (subject == .unknown) return unknown;
                 var else_value: ?Node.Index = null;
                 for (e.tree.extraRange(sw.prongs_start, sw.prongs_end)) |prong| {
@@ -443,7 +443,7 @@ const Evaluator = struct {
                         continue;
                     }
                     for (e.tree.extraRange(cases.start, cases.end)) |case| {
-                        if (eql(subject, try e.evalValue(case))) return e.evalExpr(prong_data.rhs);
+                        if (eql(subject, try e.plain(try e.evalValue(case), main_token))) return e.evalExpr(prong_data.rhs);
                     }
                 }
                 if (else_value) |value| return e.evalExpr(value);
@@ -452,15 +452,57 @@ const Evaluator = struct {
         }
     }
 
+    /// The value view of an opaque value (for `==`, sorting, output);
+    /// other values unchanged.
+    fn plain(e: *Evaluator, value: Value, token: TokenIndex) EvalError!Value {
+        if (value != .@"opaque") return value;
+        var ctx: value_types.Context = .{ .arena = e.arena, .evaluator = e };
+        const view = value.@"opaque".view(&ctx) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.CallFailed => return e.fail(token, "{s}", .{ctx.message orelse "the value view failed"}),
+        };
+        return (view orelse return e.fail(token, "{s} has no value", .{value.kindName()})).resolved();
+    }
+
+    /// `Type.function` for the signature of `function`, for values only
+    /// known at run time: calling it gives an unknown value of its result.
+    fn signatureOf(e: *Evaluator, function: *const value_types.Function) EvalError!*const value_types.Type {
+        const t = try e.arena.create(value_types.Type);
+        t.* = .function(.{ .params = function.params, .returns = function.returns });
+        return t;
+    }
+
+    /// `name` of a value only known at run time, as far as its type tells.
+    fn unknownMember(e: *Evaluator, t: *const value_types.Type, name: []const u8) EvalError!Value {
+        switch (t.kind) {
+            // A field of a struct type has a known type.
+            .@"struct" => |fields| for (fields) |f| {
+                if (std.mem.eql(u8, f.name, name)) return .{ .unknown = f.type };
+            },
+            .@"opaque" => |*info| {
+                if (info.findMethod(name)) |m| if (m.value == .function) return .{ .unknown = try e.signatureOf(m.value.function) };
+                if (info.value_type) |vt| return e.unknownMember(vt, name);
+            },
+            .optional => |child| return e.unknownMember(child, name),
+            else => {},
+        }
+        return unknown;
+    }
+
     fn member(e: *Evaluator, base: Value, name_token: TokenIndex) EvalError!Value {
         const name = e.nameOf(name_token);
         switch (base) {
-            .unknown => |t| {
-                // A field of a struct type has a known type.
-                if (t.kind == .@"struct") for (t.kind.@"struct") |f| {
-                    if (std.mem.eql(u8, f.name, name)) return .{ .unknown = f.type };
-                };
-                return unknown;
+            .unknown => |t| return e.unknownMember(t, name),
+            // `T.file`: an init of the type.
+            .type => |t| if (t.findInit(name)) |init| return init.value,
+            .@"opaque" => |o| {
+                // Methods get the value as their first argument.
+                if (o.info().findMethod(name)) |m| {
+                    if (m.value != .function) return m.value;
+                    return methods.bindFirst(e.arena, m.value.function, base);
+                }
+                // Anything else is read from the value view.
+                return e.member(try e.plain(base, name_token), name_token);
             },
             .object => |fields| for (fields) |field| {
                 if (std.mem.eql(u8, field.name, name)) return field.value;
@@ -480,12 +522,16 @@ const Evaluator = struct {
 
     fn callFunction(e: *Evaluator, node: Node.Index, callee: Value, args: []const Value) EvalError!Value {
         const token = e.tree.firstToken(node);
-        if (callee == .unknown) return unknown;
-        // `.init(...)` waits for the target type to find `init`.
+        if (callee == .unknown) {
+            // A method of a value only known at run time: its result type.
+            if (callee.unknown.kind == .function) if (callee.unknown.kind.function.returns) |returns| return .{ .unknown = returns };
+            return unknown;
+        }
+        // `.file(...)` waits for the type it meets to find its init.
         if (callee == .enum_literal) {
-            const call = try e.arena.create(Value.DeclCall);
+            const call = try e.arena.create(Value.InitCall);
             call.* = .{ .name = callee.enum_literal, .args = args };
-            return .{ .decl_call = call };
+            return .{ .init_call = call };
         }
         var ctx: value_types.Context = .{ .arena = e.arena, .evaluator = e };
         // Calling a type refines it: `types.int{ min: 1 }`.
@@ -501,10 +547,26 @@ const Evaluator = struct {
             const name = e.tree.tokenSlice(e.tree.lastToken(e.data(node).lhs));
             return e.fail(token, "'{s}' returns nothing, it can only be used as `use {s}...`", .{ name, e.tree.source[e.tree.tokens.items(.start)[e.tree.firstToken(e.data(node).lhs)]..e.tree.tokens.items(.end)[e.tree.lastToken(e.data(node).lhs)]] });
         };
+        // Declared parameters: the count must match.
+        if (callee.function.params) |params| if (params.len != args.len) {
+            return e.fail(token, "expected {d} argument(s), found {d}", .{ params.len, args.len });
+        };
+        // `.file("x")` arguments meet their parameter types here.
+        const call_args = if (callee.function.params) |params| blk: {
+            const resolved_args = try e.arena.dupe(Value, args);
+            for (resolved_args, 0..) |*arg, i| {
+                if (i >= params.len) break;
+                arg.* = schema.resolveInits(&ctx, arg.*, params[i]) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.CallFailed => return e.fail(token, "{s}", .{ctx.message orelse "init failed"}),
+                };
+            }
+            break :blk resolved_args;
+        } else args;
         // A function without declared parameters can't do anything with
         // values that are only known later.
-        if (!callee.function.accepts_unknown) for (args) |arg| if (arg == .unknown) return unknown;
-        return callee.function.call(&ctx, args) catch |err| switch (err) {
+        if (!callee.function.accepts_unknown) for (call_args) |arg| if (arg == .unknown) return unknown;
+        return callee.function.call(&ctx, call_args) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             // Already reported where it happened (in a lambda of this document).
             error.CallFailed => if (ctx.reported) error.EvalFailed else e.fail(token, "{s}", .{ctx.message orelse "call failed"}),
@@ -607,10 +669,11 @@ const Evaluator = struct {
         const rhs = try e.evalValue(d.rhs);
         if (rhs == .unknown) return e.unknownBinary(node, lhs, rhs);
         switch (op) {
-            .equal_equal => return .{ .bool = eql(lhs, rhs) },
-            .bang_equal => return .{ .bool = !eql(lhs, rhs) },
+            // Opaque values compare by their value view.
+            .equal_equal => return .{ .bool = eql(try e.plain(lhs, op_token), try e.plain(rhs, op_token)) },
+            .bang_equal => return .{ .bool = !eql(try e.plain(lhs, op_token), try e.plain(rhs, op_token)) },
             .angle_bracket_left, .angle_bracket_left_equal, .angle_bracket_right, .angle_bracket_right_equal => {
-                const order = try e.compare(lhs, rhs, op_token);
+                const order = try e.compare(try e.plain(lhs, op_token), try e.plain(rhs, op_token), op_token);
                 return .{ .bool = switch (op) {
                     .angle_bracket_left => order == .lt,
                     .angle_bracket_left_equal => order != .gt,
@@ -722,6 +785,14 @@ const Evaluator = struct {
         switch (value) {
             .string => |s| try text.appendSlice(e.arena, s),
             .int, .float, .bool, .enum_literal, .quantity => try text.print(e.arena, "{f}", .{fmtScalar(value)}),
+            // Its format, or else its value view.
+            .@"opaque" => |o| if (o.info().format) |format| {
+                var ctx: value_types.Context = .{ .arena = e.arena, .evaluator = e };
+                try text.appendSlice(e.arena, format(&ctx, o) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.CallFailed => return e.fail(token, "{s}", .{ctx.message orelse "formatting failed"}),
+                });
+            } else try e.formatInto(text, try e.plain(value, token), token),
             else => return e.fail(token, "{s} cannot be used in a string", .{value.kindName()}),
         }
     }
@@ -864,11 +935,13 @@ pub fn eql(a_raw: Value, b_raw: Value) bool {
         .unknown => false,
         .type => |x| x == b.type,
         .field_type => |x| x == b.field_type,
-        .decl_call => |x| {
-            if (!std.mem.eql(u8, x.name, b.decl_call.name) or x.args.len != b.decl_call.args.len) return false;
-            for (x.args, b.decl_call.args) |p, q| if (!eql(p, q)) return false;
+        .init_call => |x| {
+            if (!std.mem.eql(u8, x.name, b.init_call.name) or x.args.len != b.init_call.args.len) return false;
+            for (x.args, b.init_call.args) |p, q| if (!eql(p, q)) return false;
             return true;
         },
+        // Compared by their value views before; here only the same value.
+        .@"opaque" => |x| x == b.@"opaque",
         .module => |x| x == b.module,
         .unit => |x| x == b.unit,
     };
@@ -1030,6 +1103,77 @@ test "raw identifiers" {
     );
 }
 
+const TestPath = @import("test_types.zig").Path;
+
+test "opaque types" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var host = try TestPath.module(gpa);
+    defer host.deinit(gpa);
+    const libraries: []const Module.Named = &.{.{ .name = "host", .module = &host }};
+
+    var tree = try Ast.parse(a,
+        \\use host
+        \\// `.file(...)` meets its type at the parameter.
+        \\a: host.open(.file("x/a.txt"))
+        \\use p: host.Path.file("x/a.txt")
+        \\// Fields come from the value view, methods from the type.
+        \\b: p.name
+        \\c: "$p"
+        \\d: p.join("b").dir
+        \\e: p == host.Path.file("x/a.txt")
+        \\f: p
+        \\g: [host.Path.file("z/b"), host.Path.file("y/a")].sortBy([q] => q.name).map([q] => "$q")
+        \\use u: host.later()
+        \\h: u.name
+        \\i: u.join("c")
+    );
+    const sema = try Sema.analyze(a, &tree, .{ .libraries = libraries });
+    try testing.expectEqual(@as(usize, 0), sema.errors.len);
+    const result = try evaluate(a, &tree, &sema, .{ .libraries = libraries });
+    for (result.errors) |err| std.debug.print("{s}\n", .{err.message});
+    try testing.expectEqual(@as(usize, 0), result.errors.len);
+
+    const fields = result.value.object;
+    // Only known at run time, but typed: a string field of the view, and a
+    // Path from the method.
+    try testing.expect(fields[7].value.unknown.kind == .string);
+    try testing.expect(fields[8].value.unknown == &TestPath.path_type);
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var report: convert.Report = .{ .arena = a };
+    try convert.write(.json, .{ .object = fields[0..7] }, &out.writer, &report);
+    try testing.expectEqualStrings(
+        \\{
+        \\  "a": "x/a.txt",
+        \\  "b": "a.txt",
+        \\  "c": "x/a.txt",
+        \\  "d": "x/a.txt",
+        \\  "e": true,
+        \\  "f": {
+        \\    "dir": "x",
+        \\    "name": "a.txt"
+        \\  },
+        \\  "g": [
+        \\    "y/a",
+        \\    "z/b"
+        \\  ]
+        \\}
+        \\
+    , out.written());
+
+    // Errors: no such init, a method that doesn't exist, no format needed.
+    var bad_tree = try Ast.parse(a, "use host\na: host.open(.dir(\"x\"))\nb: host.Path.file(\"a\").nope");
+    const bad_sema = try Sema.analyze(a, &bad_tree, .{ .libraries = libraries });
+    const bad = try evaluate(a, &bad_tree, &bad_sema, .{ .libraries = libraries });
+    try testing.expectEqual(@as(usize, 2), bad.errors.len);
+    try testing.expectEqualStrings("Path has no init 'dir'", bad.errors[0].message);
+    try testing.expectEqualStrings("no field or member named 'nope'", bad.errors[1].message);
+}
+
 test "libraries with their own value" {
     const gpa = testing.allocator;
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -1104,7 +1248,7 @@ test "lambdas" {
     ,
         \\{"a":3,"b":[3,2,1],"c":3,"d":42,"e":["n1","n2","n3"]}
     );
-    try testEvalError("use add: [x, y] => x + y, a: add(1)", "the function expects 2 argument(s), found 1");
+    try testEvalError("use add: [x, y] => x + y, a: add(1)", "expected 2 argument(s), found 1");
     try testEvalError("use f: [n] => f(n), a: f(1)", "functions call each other too deeply (more than 256 levels)");
     // An error in the body is reported once, where it happens.
     try testEvalError("use f: [x] => x + \"a\", a: [1].map(f)", "cannot apply '+' to an integer and a string");

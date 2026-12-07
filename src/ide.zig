@@ -231,7 +231,7 @@ pub const Document = struct {
                         const args = doc.tree.extraRange(call.args_start, call.args_end);
                         const index = std.mem.indexOfScalar(Node.Index, args, n) orelse return null;
                         const callee = doc.data(parent).lhs;
-                        // An argument of a decl literal call like `.file(...)`:
+                        // An argument of an init call like `.file(...)`:
                         // the parameter of that form of the expected type.
                         if (doc.tag(callee) == .enum_literal) {
                             break try doc.declParamType(arena, parent, index) orelse return null;
@@ -247,20 +247,15 @@ pub const Document = struct {
         return typeAt(base, reversed.items);
     }
 
-    /// The type of argument `index` of a decl literal call (`.file("x")`).
+    /// The type of argument `index` of an init call (`.file("x")`): the
+    /// parameter of that init of the expected type.
     fn declParamType(doc: *const Document, arena: Allocator, call: Node.Index, index: usize) Allocator.Error!?*const Type {
         const expected = try doc.expectedType(arena, call) orelse return null;
-        const d = switch (unwrapOptional(expected).kind) {
-            .decl => |d| d,
-            else => return null,
-        };
         const name = doc.tree.identifierName(doc.mainToken(doc.data(call).lhs) + 1);
-        for (d.options) |option| {
-            if (!std.mem.eql(u8, option.name, name) or option.params.len == 0) continue;
-            if (index < option.params.len) return option.params[index];
-            return if (option.variadic) option.params[option.params.len - 1] else null;
-        }
-        return null;
+        const init_member = unwrapOptional(expected).findInit(name) orelse return null;
+        if (init_member.value != .function) return null;
+        const params = init_member.value.function.params orelse return null;
+        return if (index < params.len) params[index] else null;
     }
 
     /// The type of parameter `index` of what `callee` names: a function's
@@ -292,7 +287,14 @@ pub const Document = struct {
                 const result = doc.result orelse return null;
                 break :blk result.declValue(decl) orelse return null;
             },
-            .none => return null,
+            // `host.Path.file`: an init of a type.
+            .none => blk: {
+                if (doc.tag(callee) != .field_access) return null;
+                const base = doc.calleeValue(doc.data(callee).lhs) orelse return null;
+                if (base != .type) return null;
+                const name = doc.tree.identifierName(doc.data(callee).rhs);
+                break :blk (base.type.findInit(name) orelse return null).value;
+            },
         };
         return value.resolved();
     }
@@ -620,7 +622,7 @@ pub const Document = struct {
         return if (doc.tag(lambda) == .lambda_variadic) args[0] else args[doc.data(param).rhs];
     }
 
-    /// An enum literal or decl literal (`.safe`, `.file(...)`, `.arg(0)`)
+    /// An enum literal or init (`.safe`, `.file(...)`)
     /// described by the type expected where it stands.
     fn describeEnumLiteral(doc: *const Document, arena: Allocator, node: Node.Index) Allocator.Error!?[]const u8 {
         const name = doc.tree.identifierName(doc.mainToken(node) + 1);
@@ -632,20 +634,24 @@ pub const Document = struct {
 
         var w: std.Io.Writer.Allocating = .init(arena);
         const out = &w.writer;
+        // An init of the expected type: `.file(...)`, `.default`.
+        if (t.findInit(name)) |init_member| {
+            out.print("```sdn\n.{s}", .{name}) catch return error.OutOfMemory;
+            if (init_member.value == .function) {
+                out.writeAll("(") catch return error.OutOfMemory;
+                if (init_member.value.function.params) |params| {
+                    for (params, 0..) |param, i| {
+                        if (i != 0) out.writeAll(", ") catch return error.OutOfMemory;
+                        out.writeAll(schema.describe(param)) catch return error.OutOfMemory;
+                    }
+                } else out.writeAll("…") catch return error.OutOfMemory;
+                out.writeAll(")") catch return error.OutOfMemory;
+            }
+            out.print("\n```\n\n{s}", .{init_member.doc}) catch return error.OutOfMemory;
+            out.print("\n\nAn init of {s}.", .{schema.describe(t)}) catch return error.OutOfMemory;
+            return w.written();
+        }
         switch (t.kind) {
-            .decl => |d| {
-                const option = for (d.options) |option| {
-                    if (std.mem.eql(u8, option.name, name)) break option;
-                } else return null;
-                out.print("```sdn\n.{s}(", .{name}) catch return error.OutOfMemory;
-                for (option.params, 0..) |param, i| {
-                    if (i != 0) out.writeAll(", ") catch return error.OutOfMemory;
-                    out.writeAll(schema.describe(param)) catch return error.OutOfMemory;
-                }
-                if (option.variadic) out.writeAll(", ...") catch return error.OutOfMemory;
-                out.print(")\n```\n\n{s}", .{option.doc}) catch return error.OutOfMemory;
-                if (t.name.len != 0) out.print("\n\nA form of {s}.", .{t.name}) catch return error.OutOfMemory;
-            },
             .@"enum" => |names| {
                 out.print("```sdn\n.{s}\n```\n\nOne of", .{name}) catch return error.OutOfMemory;
                 for (names, 0..) |n, i| out.print("{s} `.{s}`", .{ if (i == 0) "" else ",", n }) catch return error.OutOfMemory;
@@ -1123,16 +1129,15 @@ pub const Document = struct {
                 try list.append(arena, .{ .label = "true", .kind = .keyword });
                 try list.append(arena, .{ .label = "false", .kind = .keyword });
             },
-            // `.file(...)`
-            .decl => |d| for (d.options) |option| try list.append(arena, .{
-                .label = try std.fmt.allocPrint(arena, "{s}{s}", .{ prefix, option.name }),
-                .kind = .function,
-                .detail = schema.describe(t),
-                .documentation = option.doc,
-                .insert_text = try std.fmt.allocPrint(arena, "{s}{s}(", .{ prefix, option.name }),
-            }),
             else => {},
         }
+        // Inits: `.file(`, `.default`.
+        for (unwrapOptional(t).inits) |init_member| try list.append(arena, .{
+            .label = try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ prefix, init_member.name, if (init_member.value == .function) "(" else "" }),
+            .kind = if (init_member.value == .function) .function else .constant,
+            .detail = schema.describe(unwrapOptional(t)),
+            .documentation = init_member.doc,
+        });
     }
 
     fn topLevelCompletions(doc: *const Document, arena: Allocator, list: *std.ArrayList(Completion)) Allocator.Error!void {
@@ -1258,6 +1263,11 @@ pub const Document = struct {
             },
             .list => .{ .methods = .list },
             .string, .multiline_string, .raw_string => .{ .methods = .string },
+            // What the function returns, as far as it is declared.
+            .call, .call_object => blk: {
+                const function = doc.calleeFunction(doc.data(expr).lhs) orelse break :blk .none;
+                break :blk placeOfType(function.returns orelse break :blk .none);
+            },
             else => .none,
         };
     }
@@ -1329,6 +1339,7 @@ pub const Document = struct {
             .list => .{ .methods = .list },
             .string => .{ .methods = .string },
             .unknown => |t| placeOfType(t),
+            .@"opaque" => |o| .{ .type = o.type },
             else => .none,
         };
     }
@@ -1336,7 +1347,7 @@ pub const Document = struct {
     /// A value only known later, of type `t`.
     fn placeOfType(t: *const Type) Place {
         return switch (t.kind) {
-            .@"struct" => .{ .type = t },
+            .@"struct", .@"opaque" => .{ .type = t },
             .list => .{ .methods = .list },
             .string => .{ .methods = .string },
             .optional => |child| placeOfType(child),
@@ -1357,8 +1368,19 @@ pub const Document = struct {
             .value => |value| if (value == .object) for (value.object) |f| {
                 if (std.mem.eql(u8, f.name, name)) return placeOfValue(f.value);
             },
-            .type => |t| for (t.kind.@"struct") |f| {
-                if (std.mem.eql(u8, f.name, name)) return placeOfType(f.type);
+            .type => |t| switch (t.kind) {
+                .@"struct" => |fields| for (fields) |f| {
+                    if (std.mem.eql(u8, f.name, name)) return placeOfType(f.type);
+                },
+                // A method's result, or a field of the value view.
+                .@"opaque" => |*info| {
+                    if (info.findMethod(name)) |m| {
+                        if (m.value == .function) if (m.value.function.returns) |r| return placeOfType(r);
+                        return .none;
+                    }
+                    if (info.value_type) |vt| return doc.memberPlace(placeOfType(vt), name, depth + 1);
+                },
+                else => {},
             },
             .decl, .none, .methods => {},
         }
@@ -1375,11 +1397,29 @@ pub const Document = struct {
                 try methodCompletions(arena, .object, list);
             },
             .methods => |receiver| try methodCompletions(arena, receiver, list),
-            .type => |t| {
-                for (t.kind.@"struct") |f| {
-                    try list.append(arena, .{ .label = f.name, .kind = .field, .detail = schema.describe(f.type), .documentation = f.doc });
-                }
-                try methodCompletions(arena, .object, list);
+            .type => |t| switch (t.kind) {
+                .@"struct" => |fields| {
+                    for (fields) |f| {
+                        try list.append(arena, .{ .label = f.name, .kind = .field, .detail = schema.describe(f.type), .documentation = f.doc });
+                    }
+                    try methodCompletions(arena, .object, list);
+                },
+                // Methods of the type, then what the value view has.
+                .@"opaque" => |*info| {
+                    for (info.methods) |m| {
+                        const function = if (m.value == .function) m.value.function else null;
+                        try list.append(arena, .{
+                            .label = m.name,
+                            .kind = .function,
+                            .detail = "method",
+                            .documentation = m.doc,
+                            .insert_text = if (function) |f| try callInsert(arena, m.name, f) else null,
+                            .snippet = function != null,
+                        });
+                    }
+                    if (info.value_type) |vt| try doc.memberCompletions(arena, placeOfType(vt), list);
+                },
+                else => {},
             },
             .module => |lib| {
                 for (lib.members.keys(), lib.members.values()) |name, member| {
@@ -1534,9 +1574,11 @@ pub fn writePreview(w: *std.Io.Writer, value: Value, depth: usize) std.Io.Writer
         .function => |f| {
             // Declared functions show their signature.
             try w.writeAll("fn(");
-            if (f.params) |params| for (params, 0..) |p, i| {
-                if (i != 0) try w.writeAll(", ");
-                try w.writeAll(schema.describe(p));
+            if (f.params) |params| {
+                for (params, 0..) |p, i| {
+                    if (i != 0) try w.writeAll(", ");
+                    try w.writeAll(schema.describe(p));
+                }
             } else try w.writeAll("…");
             try w.writeAll(")");
             if (f.returns) |r| try w.print(" -> {s}", .{schema.describe(r)});
@@ -1544,7 +1586,8 @@ pub fn writePreview(w: *std.Io.Writer, value: Value, depth: usize) std.Io.Writer
         .module => |lib| if (lib.value) |own| try writePreview(w, own, depth) else try w.writeAll("library"),
         // Units declared with `lib.unit` get their name only when the library is loaded.
         .unit => |u| if (u.name.len != 0) try w.print("unit {s} ({s})", .{ u.name, u.dimension }) else try w.print("unit ({s})", .{u.dimension}),
-        .decl_call => |call| try w.print(".{s}(…)", .{call.name}),
+        .init_call => |call| try w.print(".{s}(…)", .{call.name}),
+        .@"opaque" => |o| try w.print("{s}", .{if (o.type.name.len != 0) o.type.name else "opaque"}),
         .type => |t| try w.print("type: {s}", .{schema.describe(t)}),
         .field_type => |f| {
             try w.print("type: {s}, default ", .{schema.describe(f.type)});
@@ -1918,6 +1961,42 @@ test "types of lambda parameters" {
     const unused_doc = try Document.init(testing.allocator, unused, options);
     defer unused_doc.deinit();
     try testing.expect(std.mem.indexOf(u8, (try unused_doc.hover(a, std.mem.indexOf(u8, unused, "=>").?)).?, "Not called") != null);
+}
+
+test "opaque values in the editor" {
+    var host = try @import("test_types.zig").Path.module(testing.allocator);
+    defer host.deinit(testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const options: Options = .{ .libraries = &.{.{ .name = "host", .module = &host }} };
+    const labels = struct {
+        fn labels(alloc: Allocator, items: []const Completion) ![]const u8 {
+            var out: std.ArrayList(u8) = .empty;
+            for (items) |item| try out.print(alloc, "{s} ", .{item.label});
+            return out.items;
+        }
+    }.labels;
+
+    const source = "use host\nuse p: host.Path.file(\"x/a\")\nuse u: host.later()\na: p.\n";
+    const doc = try Document.init(testing.allocator, source, options);
+    defer doc.deinit();
+    // Methods, then the fields of the value view; also for unknown values.
+    try testing.expectEqualStrings("join dir name keys values fields ", try labels(a, try doc.completions(a, std.mem.indexOf(u8, source, "p.\n").? + 2)));
+    const unknown_source = "use host\nuse u: host.later()\na: u.\n";
+    const unknown_doc = try Document.init(testing.allocator, unknown_source, options);
+    defer unknown_doc.deinit();
+    try testing.expectEqualStrings("join dir name keys values fields ", try labels(a, try unknown_doc.completions(a, unknown_source.len - 1)));
+    // Inits where the type is expected.
+    const arg_source = "use host\na: host.open()\n";
+    const arg_doc = try Document.init(testing.allocator, arg_source, options);
+    defer arg_doc.deinit();
+    try testing.expect(std.mem.startsWith(u8, try labels(a, try arg_doc.completions(a, std.mem.indexOf(u8, arg_source, "(").? + 1)), ".file( "));
+    const valid = "use host\nuse p: host.Path.file(\"x/a\")\nb: p.name\n";
+    const valid_doc = try Document.init(testing.allocator, valid, options);
+    defer valid_doc.deinit();
+    const hover = (try valid_doc.hover(a, std.mem.indexOf(u8, valid, "p:").?)).?;
+    try testing.expect(std.mem.indexOf(u8, hover, "use p: Path") != null);
 }
 
 test "definitions in library files" {
