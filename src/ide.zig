@@ -639,8 +639,20 @@ pub const Document = struct {
                 writeParams(arena, out, init_member.value.function, false) catch return error.OutOfMemory;
                 out.writeAll(")") catch return error.OutOfMemory;
             }
-            out.print("\n```\n\n{s}", .{init_member.doc}) catch return error.OutOfMemory;
-            out.print("\n\nAn init of {s}.", .{schema.describe(t)}) catch return error.OutOfMemory;
+            if (init_member.value == .function) if (init_member.value.function.returns) |r| {
+                out.print(" -> {s}", .{schema.describe(r)}) catch return error.OutOfMemory;
+            };
+            out.writeAll("\n```") catch return error.OutOfMemory;
+            if (init_member.doc.len != 0) out.print("\n\n{s}", .{init_member.doc}) catch return error.OutOfMemory;
+            // Where it comes from: `pckr.Source`, also for a union's field type.
+            const owner = t.initOwner(name) orelse t;
+            if (try doc.findType(arena, owner)) |found| {
+                out.print("\n\nAn init of `{s}.{s}`", .{ found.top, found.path }) catch return error.OutOfMemory;
+            } else {
+                out.print("\n\nAn init of {s}", .{schema.describe(owner)}) catch return error.OutOfMemory;
+            }
+            if (owner != t) out.print(" (one of {s})", .{try schema.describeAlloc(arena, t)}) catch return error.OutOfMemory;
+            out.writeAll(".") catch return error.OutOfMemory;
             return w.written();
         }
         switch (t.kind) {
@@ -797,7 +809,7 @@ pub const Document = struct {
         const value = if (parent != no_parent and (doc.tag(parent) == .call or doc.tag(parent) == .call_object) and doc.data(parent).lhs == node) parent else node;
         const t = unwrapOptional(try doc.expectedType(arena, value) orelse return null);
         const init_member = t.findInit(name) orelse return null;
-        return doc.typePartDefinition(arena, t, "inits", name, init_member.source);
+        return doc.typePartDefinition(arena, t.initOwner(name) orelse t, "inits", name, init_member.source);
     }
 
     /// What `x.name` names when `x` is a type (`T.file`, an init), an opaque
@@ -954,6 +966,16 @@ pub const Document = struct {
         }) item_start -= 1;
         const item = std.mem.trimStart(u8, doc.source[item_start..end], " \t\r");
 
+        // An argument of a call: what the parameter allows (`.run("x", |`).
+        if (path.len == 0 or (path[0] == '.' and isName(path[1..]))) {
+            // `.run("x", .)` doesn't parse: look in a copy with a name after the dot.
+            const typed_doc = if (doc.tree.errors.len != 0) try doc.patched(arena, end) orelse doc else doc;
+            if (try typed_doc.argumentType(arena, start)) |t| {
+                try typeValueCompletions(arena, t, path.len != 0, &list);
+                return list.items;
+            }
+        }
+
         // A field name: offer the schema's missing fields.
         if (isName(item)) {
             if (try doc.fieldCompletions(arena, doc.containerAt(offset), &list)) return list.items;
@@ -967,11 +989,6 @@ pub const Document = struct {
                 try doc.valueCompletions(arena, doc.containerAt(offset), name, has_dot, &list);
                 if (has_dot) return list.items;
             }
-        }
-
-        // An argument of a call: what the parameter allows.
-        if (path.len == 0 or (path[0] == '.' and isName(path[1..]))) {
-            if (try doc.argumentType(arena, start)) |t| try typeValueCompletions(arena, t, path.len != 0, &list);
         }
 
         // Enum literals and numbers (units) have no other completions.
@@ -1225,12 +1242,21 @@ pub const Document = struct {
         }
         const call = best orelse return null;
         const c = doc.tree.extraData(doc.data(call).rhs, Node.Call);
+        // Directly inside the parentheses, not in an object or list there.
+        var depth: usize = 0;
+        for (doc.source[starts[doc.mainToken(call)] + 1 .. before]) |ch| switch (ch) {
+            '(', '[', '{' => depth += 1,
+            ')', ']', '}' => depth -|= 1,
+            else => {},
+        };
+        if (depth != 0) return null;
         var index: usize = 0;
         for (doc.tree.extraRange(c.args_start, c.args_end)) |arg| {
             if (starts[doc.tree.firstToken(arg)] < offset) index += 1;
         }
-        // The argument being typed replaces itself.
-        if (offset != before and index > 0) index -= 1;
+        // The argument being typed starts at `offset` and isn't counted.
+        // `.run(...)`: an init of the expected type.
+        if (doc.tag(doc.data(call).lhs) == .enum_literal) return doc.declParamType(arena, call, index);
         return doc.paramType(arena, doc.data(call).lhs, index);
     }
 
@@ -1258,12 +1284,18 @@ pub const Document = struct {
             if (target.isImplicitUnion() and source.type.kind == .@"enum") for (source.type.kind.@"enum") |n| {
                 try list.append(arena, .{ .label = try std.fmt.allocPrint(arena, "{s}{s}", .{ prefix, n }), .kind = .enum_member, .detail = schema.describe(source.type) });
             };
-            for (source.type.inits) |init_member| try list.append(arena, .{
-                .label = try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ prefix, init_member.name, if (init_member.value == .function) "(" else "" }),
-                .kind = if (init_member.value == .function) .function else .constant,
-                .detail = schema.describe(source.type),
-                .documentation = init_member.doc,
-            });
+            for (source.type.inits) |init_member| {
+                const is_function = init_member.value == .function;
+                try list.append(arena, .{
+                    .label = try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ prefix, init_member.name, if (is_function) "(" else "" }),
+                    .kind = if (is_function) .function else .constant,
+                    .detail = schema.describe(source.type),
+                    .documentation = init_member.doc,
+                    // `.file($0)`, or `.options{$0}` for an init taking an object.
+                    .insert_text = if (is_function) try std.fmt.allocPrint(arena, "{s}{s}", .{ prefix, try callInsert(arena, init_member.name, init_member.value.function) }) else null,
+                    .snippet = is_function,
+                });
+            }
         }
     }
 
@@ -2396,7 +2428,52 @@ test "hover on decl and enum literals" {
     const config = try Document.init(testing.allocator, config_source, options);
     defer config.deinit();
     const file = (try config.hover(a, std.mem.indexOf(u8, config_source, "file").?)).?;
-    try testing.expect(std.mem.startsWith(u8, file, "```sdn\n.file(a string)\n```"));
+    try testing.expect(std.mem.startsWith(u8, file, "```sdn\n.file(a string) -> DataSource\n```"));
+}
+
+test "init calls with rest arguments in the editor" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var host = try @import("test_types.zig").Path.module(testing.allocator);
+    defer host.deinit(testing.allocator);
+    // `.run(...)` takes strings or Paths after the first argument.
+    const Run = struct {
+        const params = [_]*const Type{&.string};
+        fn later(_: *@import("Value.zig").Context, _: []const Value) @import("Value.zig").Error!Value {
+            return .{ .unknown = &step };
+        }
+        const run_fn: @import("Value.zig").Function = .{ .call = later, .params = &params, .rest = &@import("test_types.zig").Path.arg_type, .returns = &step };
+        const step: Type = .@"opaque"("Step", "", &.{.{ .name = "run", .value = .{ .function = &run_fn } }}, .{});
+        const schema_type: Type = .@"struct"("", &.{.{ .name = "build", .type = &step }});
+    };
+    const options: Options = .{ .libraries = &.{.{ .name = "host", .module = &host }}, .schema = &Run.schema_type };
+    const labels = struct {
+        fn labels(alloc: Allocator, items: []const Completion) ![]const u8 {
+            var out: std.ArrayList(u8) = .empty;
+            for (items) |item| try out.print(alloc, "{s} ", .{item.label});
+            return out.items;
+        }
+    }.labels;
+
+    const source = "build: .run(\"gcc\", )\n";
+    const doc = try Document.init(testing.allocator, source, options);
+    defer doc.deinit();
+    try testing.expectEqualStrings(".file( ", try labels(a, try doc.completions(a, std.mem.indexOf(u8, source, ", ").? + 2)));
+    // The call is closed, the cursor goes inside.
+    const file_completion = (try doc.completions(a, std.mem.indexOf(u8, source, ", ").? + 2))[0];
+    try testing.expectEqualStrings(".file($0)", file_completion.insert_text.?);
+    try testing.expect(file_completion.snippet);
+    const dotted = "build: .run(\"gcc\", .)\n";
+    const dotted_doc = try Document.init(testing.allocator, dotted, options);
+    defer dotted_doc.deinit();
+    try testing.expectEqualStrings("file( ", try labels(a, try dotted_doc.completions(a, std.mem.indexOf(u8, dotted, ".)").? + 1)));
+
+    const typed = "build: .run(\"gcc\", .file(\"x/a\"))\n";
+    const typed_doc = try Document.init(testing.allocator, typed, options);
+    defer typed_doc.deinit();
+    const hover = (try typed_doc.hover(a, std.mem.indexOf(u8, typed, "file").?)).?;
+    try testing.expectEqualStrings("```sdn\n.file(a string) -> Path\n```\n\nA file path.\n\nAn init of `host.Path` (one of a string or Path).", hover);
 }
 
 test "documents being typed" {

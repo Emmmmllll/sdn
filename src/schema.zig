@@ -683,12 +683,8 @@ const Checker = struct {
 
     fn check(c: *Checker, raw: Value, t: *const Type) Allocator.Error!Value {
         var v = raw.resolved();
-        // Only known when the program runs: only its type can be checked.
-        if (v == .unknown) {
-            if (!compatible(v.unknown, t)) try c.issue("expected {s}, found {s} (known when the program runs)", .{ describe(t), describe(v.unknown) });
-            return v;
-        }
-        // `.file("x")` meets its type here.
+        // `.file("x")` meets its type here. In the editor, an init without
+        // `is` gives a value only known when the program runs.
         if (v == .init_call or v == .enum_literal) {
             var ctx: Context = .{ .arena = c.arena };
             const created = resolveInit(&ctx, v, t, .fail) catch |err| switch (err) {
@@ -699,6 +695,11 @@ const Checker = struct {
                 },
             };
             if (created) |new| v = new.resolved();
+        }
+        // Only known when the program runs: only its type can be checked.
+        if (v == .unknown) {
+            if (!compatible(v.unknown, t)) try c.issue("expected {s}, found {s} (known when the program runs)", .{ try describeAlloc(c.arena, t), describe(v.unknown) });
+            return v;
         }
         switch (t.kind) {
             .any => return v,

@@ -149,6 +149,16 @@ pub const Type = struct {
         return null;
     }
 
+    /// The type that declares the init `name`: `t`, or for a union chosen by
+    /// the value the field type that has it.
+    pub fn initOwner(t: *const Type, name: []const u8) ?*const Type {
+        for (t.inits) |init| if (std.mem.eql(u8, init.name, name)) return t;
+        if (t.isImplicitUnion()) for (t.kind.@"union") |f| {
+            if (f.type.initOwner(name)) |owner| return owner;
+        };
+        return null;
+    }
+
     /// A union whose field is chosen by the value (`explicit: false`).
     pub fn isImplicitUnion(t: *const Type) bool {
         return t.kind == .@"union" and !t.explicit;
