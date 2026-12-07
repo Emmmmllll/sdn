@@ -373,6 +373,32 @@ test "opaque values into Zig types" {
     try testing.expect(parsed.value.view == .@"opaque");
 }
 
+test "fromOpaque may fail" {
+    const test_types = @import("test_types.zig");
+    const Path = struct {
+        name: []const u8,
+
+        pub const sdn_type = &test_types.Path.path_type;
+        pub fn fromOpaque(o: *const value_types.Opaque) error{EmptyName}!@This() {
+            const data: *const test_types.Path.Data = @ptrCast(@alignCast(o.userdata.?));
+            if (data.name.len == 0) return error.EmptyName;
+            return .{ .name = data.name };
+        }
+    };
+    const C = struct { a: Path };
+    var host = try test_types.Path.module(testing.allocator);
+    defer host.deinit(testing.allocator);
+    const libraries: []const Module.Named = &.{.{ .name = "host", .module = &host }};
+    const parsed = try eval(C, testing.allocator, "a: .file(\"x/b\")", .{ .libraries = libraries });
+    defer parsed.deinit();
+    try testing.expectEqualStrings("b", parsed.value.a.name);
+
+    var d: Diagnostics = .init(testing.allocator);
+    defer d.deinit();
+    try testing.expectError(error.InvalidDocument, eval(C, testing.allocator, "a: .file(\"x/\")", .{ .libraries = libraries, .diagnostics = &d }));
+    try testing.expectEqualStrings("cannot read Path: EmptyName", d.messages.items[0].text[std.mem.indexOf(u8, d.messages.items[0].text, "cannot").?..]);
+}
+
 test "unions chosen by the value and rest arguments" {
     const test_types = @import("test_types.zig");
     const Path = struct {
@@ -561,8 +587,9 @@ const Converter = struct {
         if (value == .unknown) return c.fail("the value is only known when the program runs (a library function without `is`)", .{});
         if (T == Value) return c.dupeValue(value);
         // A Zig type for an opaque SDN type: `pub const sdn_type` and
-        // `pub fn fromOpaque(*const sdn.Opaque) T`. `.file(...)` resolves
-        // against the SDN type's inits.
+        // `pub fn fromOpaque(*const sdn.Opaque) T` (or `!T`: an error fails
+        // the conversion, located). `.file(...)` resolves against the SDN
+        // type's inits.
         if (comptime hasSdnType(T)) {
             var v = value;
             if (v == .init_call or v == .enum_literal) {
@@ -573,7 +600,11 @@ const Converter = struct {
                 };
                 if (created) |new| v = new.resolved();
             }
-            if (v == .@"opaque" and v.@"opaque".type == T.sdn_type) return T.fromOpaque(v.@"opaque");
+            if (v == .@"opaque" and v.@"opaque".type == T.sdn_type) {
+                const result = T.fromOpaque(v.@"opaque");
+                if (@typeInfo(@TypeOf(result)) != .error_union) return result;
+                return result catch |err| c.fail("cannot read {s}: {t}", .{ T.sdn_type.name, err });
+            }
             return c.fail("expected {s}, found {s}", .{ T.sdn_type.name, v.kindName() });
         }
         // A union whose field is chosen by the value's type: the opaque

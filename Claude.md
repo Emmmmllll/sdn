@@ -106,7 +106,8 @@ library, CLI (`sdn`), formatter and (later) language server in Zig 0.17.
   `.default`) is written `default: lib.opaque_constant` and loads as a value of the
   type only known later.
 - Zig types map to opaque SDN types with `pub const sdn_type = &t` and
-  `pub fn fromOpaque(*const sdn.Opaque) T` (`sdn.eval`); `.file(...)`
+  `pub fn fromOpaque(*const sdn.Opaque) T` or `!T` (an error fails the
+  conversion: `cannot read Path: EmptyName`) (`sdn.eval`); `.file(...)`
   resolves against `sdn_type`'s inits.
 - `ctx.expectUnion(T, value)`: converts an argument into a tagged union like
   `sdn.eval` (by value with `sdn_explicit = false`); fails the call with the
