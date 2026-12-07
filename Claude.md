@@ -192,6 +192,7 @@ src/
   libgen.zig      writes loaded libraries as library files (`sdn lib <name>`)
                   and schemas as schema files (`generateSchema`)
   runner.zig      runner descriptions (`--sdn-describe`), loading them, globs
+  passes.zig      reading a document in passes (`sdn.passes`)
   test_types.zig  a host library with an opaque `Path`, for tests
 examples/runner.zig  an example runner (`zig build example-runner`)
   analysis.zig    the steps every tool runs, incl. `std.schema`/`std.library`
@@ -446,8 +447,18 @@ os: lib.module{ value: "linux", members{ theme: "dark" } }
   a path and describes it again when it changes; errors go to
   `window/showMessage`. A new description loads into a fresh arena; the
   old one is freed after the documents were checked again.
-- Not done yet: the pass API for staged runners (evaluate again with more
-  functions implemented, query what is known).
+- Passes (`sdn.passes`, src/passes.zig) for runners that work between
+  evaluations (fetch, build): `Document.init(gpa, source, .{ .schema })`
+  once, then `doc.evaluate(libraries)` per pass with that pass's library
+  implementations. `Pass.ok/report/value(path)/isKnown(path)/get(T, path,
+  diag)`; `get` fails with `error.NotKnownYet` ("'build' is only known in
+  a later pass", with location) if a part isn't known yet.
+- Pending values: an opaque value whose value view is `.unknown` (e.g. a
+  dependency described but not fetched; the spec is in its userdata).
+  `p.exe` is then an unknown of the view's field type, `"$p.exe"` an
+  unknown string, `==`/`<` unknown bools. In the editor the same functions
+  (declared without implementation) give plain unknown values: same typing.
+- Type errors show up in the first pass, before anything is fetched.
 - Hosts can still embed the LSP (`sdn_lsp.runStdio`) with their libraries.
 
 ## Conventions

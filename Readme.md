@@ -135,6 +135,12 @@ runner aren't run in the editor: their results are typed values that are
 only known when the program runs. See `examples/runner.zig`
 (`zig build example-runner`).
 
+Runners that need work between reading parts of a document (fetching
+dependencies, building) read it in passes with `sdn.passes`: each pass
+evaluates the document with that pass's implementations; values that need
+later work are "only known later" but already type checked, and
+`pass.get(T, "build", &diag)` tells whether a part is known yet.
+
 ### Neovim 0.12 or higher
 in `ide/nvim` are parts that can be added to the neovim config for lsp support
 

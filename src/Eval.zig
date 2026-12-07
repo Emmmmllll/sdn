@@ -497,6 +497,17 @@ const Evaluator = struct {
         }
     }
 
+    /// The value view of `value` if it is an opaque value with one, else
+    /// null. `.unknown`: a pending value, only known in a later pass.
+    fn plainOrNull(e: *Evaluator, value: Value, token: TokenIndex) EvalError!?Value {
+        var ctx: value_types.Context = .{ .arena = e.arena, .evaluator = e };
+        const view = value.@"opaque".view(&ctx) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.CallFailed => return e.fail(token, "{s}", .{ctx.message orelse "the value view failed"}),
+        };
+        return if (view) |v| v.resolved() else null;
+    }
+
     /// The value view of an opaque value (for `==`, sorting, output);
     /// other values unchanged.
     fn plain(e: *Evaluator, value: Value, token: TokenIndex) EvalError!Value {
@@ -714,11 +725,25 @@ const Evaluator = struct {
         const rhs = try e.evalValue(d.rhs);
         if (rhs == .unknown) return e.unknownBinary(node, lhs, rhs);
         switch (op) {
-            // Opaque values compare by their value view.
-            .equal_equal => return .{ .bool = eql(try e.plain(lhs, op_token), try e.plain(rhs, op_token)) },
-            .bang_equal => return .{ .bool = !eql(try e.plain(lhs, op_token), try e.plain(rhs, op_token)) },
+            // Opaque values compare by their value view (pending ones: only
+            // known later).
+            .equal_equal, .bang_equal, .angle_bracket_left, .angle_bracket_left_equal, .angle_bracket_right, .angle_bracket_right_equal => if (lhs == .@"opaque" or rhs == .@"opaque") {
+                const a = try e.plain(lhs, op_token);
+                const b = try e.plain(rhs, op_token);
+                if (a == .unknown or b == .unknown) return e.unknownBinary(node, a, b);
+                return e.binaryOp(op, a, b, op_token);
+            },
+            else => {},
+        }
+        return e.binaryOp(op, lhs, rhs, op_token);
+    }
+
+    fn binaryOp(e: *Evaluator, op: Token.Tag, lhs: Value, rhs: Value, op_token: TokenIndex) EvalError!Value {
+        switch (op) {
+            .equal_equal => return .{ .bool = eql(lhs, rhs) },
+            .bang_equal => return .{ .bool = !eql(lhs, rhs) },
             .angle_bracket_left, .angle_bracket_left_equal, .angle_bracket_right, .angle_bracket_right_equal => {
-                const order = try e.compare(try e.plain(lhs, op_token), try e.plain(rhs, op_token), op_token);
+                const order = try e.compare(lhs, rhs, op_token);
                 return .{ .bool = switch (op) {
                     .angle_bracket_left => order == .lt,
                     .angle_bracket_left_equal => order != .gt,
@@ -812,7 +837,9 @@ const Evaluator = struct {
                     .string_text => try decodeEscapes(e.arena, &text, e.slice(e.mainToken(part))),
                     .string_ref => {
                         const value = try e.evalValue(e.data(part).lhs);
-                        if (value == .unknown) {
+                        // Also a pending opaque value (its view isn't known yet).
+                        const pending = value == .@"opaque" and if (try e.plainOrNull(value, e.mainToken(part))) |view| view == .unknown else false;
+                        if (value == .unknown or pending) {
                             is_unknown = true;
                             continue;
                         }

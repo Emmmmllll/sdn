@@ -40,6 +40,8 @@ pub const libgen = @import("libgen.zig");
 pub const libfile = @import("libfile.zig");
 /// Runners describe their schema and libraries for the language server.
 pub const runner = @import("runner.zig");
+/// Reading a document in passes (runners that fetch or build in between).
+pub const passes = @import("passes.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

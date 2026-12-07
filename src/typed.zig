@@ -81,7 +81,7 @@ pub const Diagnostics = struct {
         d.arena.deinit();
     }
 
-    fn add(d: *Diagnostics, tree: ?*const Ast, token: ?Ast.TokenIndex, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
+    pub fn add(d: *Diagnostics, tree: ?*const Ast, token: ?Ast.TokenIndex, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
         var line: u32 = 0;
         var column: u32 = 0;
         if (tree != null and token != null) {
@@ -133,21 +133,7 @@ pub fn eval(comptime T: type, gpa: Allocator, source: [:0]const u8, options: Opt
         .base_dir = options.base_dir,
     });
     const tree = result.tree;
-    if (diag) |d| {
-        for (tree.errors) |err| {
-            var buf: std.Io.Writer.Allocating = .init(a);
-            tree.renderError(err, &buf.writer) catch return error.OutOfMemory;
-            try d.add(tree, err.token, "{s}", .{buf.written()});
-        }
-        for (result.sema.errors) |err| {
-            var buf: std.Io.Writer.Allocating = .init(a);
-            result.sema.renderError(err, &buf.writer) catch return error.OutOfMemory;
-            try d.add(tree, err.token, "{s}", .{buf.written()});
-        }
-        for (result.config_errors) |err| try d.add(tree, err.token, "{s}", .{err.text});
-        // Unresolved names fail again when evaluated; report them once.
-        if (result.sema.errors.len == 0) if (result.result) |r| for (r.errors) |err| try d.add(tree, err.token, "{s}", .{err.message});
-    }
+    if (diag) |d| try reportAnalysis(d, a, result);
     if (result.hasErrors()) return error.InvalidDocument;
 
     var c: Converter = .{
@@ -161,8 +147,39 @@ pub fn eval(comptime T: type, gpa: Allocator, source: [:0]const u8, options: Opt
     return .{ .arena = arena, .value = value };
 }
 
-/// Converts an evaluated value into `T` without a document, e.g. for values
-/// from libraries. Memory is allocated in `arena`.
+/// Adds the problems of an analyzed document to `d`: syntax, names,
+/// configuration, evaluation and schema problems.
+pub fn reportAnalysis(d: *Diagnostics, arena: Allocator, result: analysis.Analysis) Allocator.Error!void {
+    const tree = result.tree;
+    for (tree.errors) |err| {
+        var buf: std.Io.Writer.Allocating = .init(arena);
+        tree.renderError(err, &buf.writer) catch return error.OutOfMemory;
+        try d.add(tree, err.token, "{s}", .{buf.written()});
+    }
+    for (result.sema.errors) |err| {
+        var buf: std.Io.Writer.Allocating = .init(arena);
+        result.sema.renderError(err, &buf.writer) catch return error.OutOfMemory;
+        try d.add(tree, err.token, "{s}", .{buf.written()});
+    }
+    for (result.config_errors) |err| try d.add(tree, err.token, "{s}", .{err.text});
+    // Unresolved names fail again when evaluated; report them once.
+    if (result.sema.errors.len == 0) if (result.result) |r| for (r.errors) |err| try d.add(tree, err.token, "{s}", .{err.message});
+    for (result.schema_issues) |issue| {
+        var path: std.Io.Writer.Allocating = .init(arena);
+        Ast.formatPath(issue.path, &path.writer) catch return error.OutOfMemory;
+        const sep = if (path.written().len != 0) ": " else "";
+        try d.add(tree, tree.locatePath(issue.path), "{s}{s}{s}", .{ path.written(), sep, issue.message });
+    }
+}
+
+/// Converts `value`, found at `path` in the document `tree`, into `T`.
+/// Messages name the full path and point into the document.
+pub fn convertAt(comptime T: type, arena: Allocator, tree: *const Ast, value: Value, path: []const Ast.PathSegment, diagnostics: ?*Diagnostics) Error!T {
+    var c: Converter = .{ .arena = arena, .work = arena, .tree = tree, .diagnostics = diagnostics, .ignore_unknown_fields = false };
+    try c.path.appendSlice(arena, path);
+    return c.convert(T, value);
+}
+
 /// The schema type for reading documents into `T` with `sdn.eval`, e.g. for
 /// a runner's description or the language server. Zig default values become
 /// field defaults. A type can bring its own SDN type with
@@ -341,6 +358,8 @@ test "schemas from Zig types" {
     , text);
 }
 
+/// Converts an evaluated value into `T` without a document, e.g. for values
+/// from libraries. Memory is allocated in `arena`.
 pub fn fromValue(comptime T: type, arena: Allocator, value: Value, diagnostics: ?*Diagnostics) Error!T {
     var c: Converter = .{ .arena = arena, .work = arena, .tree = null, .diagnostics = diagnostics, .ignore_unknown_fields = false };
     return c.convert(T, value);
