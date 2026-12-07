@@ -8,7 +8,12 @@ const Value = value_types.Value;
 
 /// A host library with an opaque type `Path`, for the tests.
 pub const Path = struct {
-    pub const Data = struct { dir: []const u8, name: []const u8 };
+    pub const Data = struct {
+        dir: []const u8,
+        name: []const u8,
+
+        pub const sdn_type = &path_type;
+    };
 
     const view_type: value_types.Type = .@"struct"("", &.{
         .{ .name = "dir", .type = &.string },
@@ -31,11 +36,7 @@ pub const Path = struct {
     const later_fn: value_types.Function = .{ .call = later, .params = &.{}, .returns = &path_type };
 
     fn make(ctx: *value_types.Context, dir: []const u8, name: []const u8) value_types.Error!Value {
-        const data = try ctx.arena.create(Data);
-        data.* = .{ .dir = dir, .name = name };
-        const o = try ctx.arena.create(value_types.Opaque);
-        o.* = .{ .type = &path_type, .userdata = data };
-        return .{ .@"opaque" = o };
+        return .{ .@"opaque" = try ctx.makeOpaque(Data, .{ .dir = dir, .name = name }) };
     }
 
     fn dataOf(o: *const value_types.Opaque) *const Data {

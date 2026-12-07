@@ -108,6 +108,9 @@ library, CLI (`sdn`), formatter and (later) language server in Zig 0.17.
 - Zig types map to opaque SDN types with `pub const sdn_type = &t` and
   `pub fn fromOpaque(*const sdn.Opaque) T` (`sdn.eval`); `.file(...)`
   resolves against `sdn_type`'s inits.
+- Creating opaque values in library functions: `ctx.makeOpaque(T, value)`
+  (copies into `ctx.arena`) or `ctx.makeOpaqueFromPtr(T, ptr)`; both use
+  `T.sdn_type` and return `*Opaque` (`.{ .@"opaque" = o }`).
 - Fields with a type known from the schema (or `sdn.eval`'s `T`) resolve
   `.file(...)` right away while evaluating (`Eval.Options.expected`,
   `analysis.Options.expected`), so `"$out.dir"` works. Inits the type

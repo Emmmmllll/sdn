@@ -321,6 +321,23 @@ pub const Context = struct {
         return result;
     }
 
+    /// Copies `value` into the arena and wraps it in an opaque value of
+    /// `T.sdn_type`. Return it as `.{ .@"opaque" = o }`.
+    pub fn makeOpaque(ctx: *Context, T: type, value: T) Error!*Opaque {
+        const data = try ctx.arena.create(T);
+        data.* = value;
+        return ctx.makeOpaqueFromPtr(T, data);
+    }
+
+    /// An opaque value of `T.sdn_type` whose userdata is `value`. `value`
+    /// must live as long as the result (e.g. in `ctx.arena`).
+    pub fn makeOpaqueFromPtr(ctx: *Context, T: type, value: *T) Error!*Opaque {
+        if (!@hasDecl(T, "sdn_type")) @compileError(@typeName(T) ++ " needs `pub const sdn_type: *const sdn.Type`");
+        const o = try ctx.arena.create(Opaque);
+        o.* = .{ .type = T.sdn_type, .userdata = value };
+        return o;
+    }
+
     pub fn expectValue(ctx: *Context, T: type, val: Value) Error!T {
         if (T == i64) return ctx.expectInt(val);
         if (T == f64) return ctx.expectFloat(val);
