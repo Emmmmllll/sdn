@@ -54,7 +54,6 @@ pub fn createTypesLibrary(gpa: Allocator) Allocator.Error!Library {
     try lib.put(gpa, "function", .{ .function = &function_fn }, "`function{ params: [T, ...], returns: T }`: a function value, e.g. a lambda `[x] => x * 2`.");
     try lib.put(gpa, "map", .{ .function = &map_fn }, "`map(T)`: an object with any field names whose values are `T`.");
     try lib.put(gpa, "DataSource", .{ .type = &data_source }, data_source.doc);
-    try lib.put(gpa, "Execution", .{ .type = &execution }, execution.doc);
     try lib.put(gpa, "quantity", .{ .function = &quantity_fn }, "`quantity{ unit: std.units.pt }` or `quantity{ dimension: \"length\" }`: a number with a unit, converted into `unit`.");
     return lib;
 }
@@ -298,18 +297,6 @@ pub const data_source: Type = .{
     .kind = .{ .decl = .{ .options = &.{
         .{ .name = "file", .params = &.{&.string}, .doc = "A file, relative to the document that names it." },
     } } },
-};
-
-/// `.shell(...)` or a function value: how a declared function runs.
-pub const execution: Type = .{
-    .name = "Execution",
-    .doc = "How a library function runs: a function value like `[x] => ...` or `.shell(\"cmd\", ...)`.",
-    .kind = .{ .decl = .{
-        .options = &.{
-            .{ .name = "shell", .params = &.{&.any}, .variadic = true, .doc = "Runs a command made of fixed strings and numbers; its output is the result (read as the `returns` type)." },
-        },
-        .other = &.any,
-    } },
 };
 
 // ---------------------------------------------------------------------------

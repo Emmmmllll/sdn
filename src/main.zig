@@ -89,10 +89,8 @@ pub fn main(init: std.process.Init) !void {
         // The builtins for schema and library files can be written too.
         const types_lib = try arena.create(sdn.Library);
         types_lib.* = try sdn.createTypesLibrary(arena);
-        const lib_state = try arena.create(sdn.libfile.Lib);
-        lib_state.* = .{ .io = io };
         const lib_lib = try arena.create(sdn.Library);
-        lib_lib.* = try lib_state.library(arena);
+        lib_lib.* = try sdn.libfile.createLibLibrary(arena);
         var all: std.ArrayList(sdn.Library.Named) = .empty;
         try all.appendSlice(arena, libraries);
         try all.appendSlice(arena, &.{ .{ .name = "types", .library = types_lib }, .{ .name = "lib", .library = lib_lib } });
@@ -240,10 +238,8 @@ fn buildLibraries(
     // `types` and `lib` are only for library files.
     const types_lib = try arena.create(sdn.Library);
     types_lib.* = try sdn.createTypesLibrary(arena);
-    const lib_state = try arena.create(sdn.libfile.Lib);
-    lib_state.* = .{ .io = io };
     const lib_lib = try arena.create(sdn.Library);
-    lib_lib.* = try lib_state.library(arena);
+    lib_lib.* = try sdn.libfile.createLibLibrary(arena);
 
     // Library files may use the libraries loaded before them.
     for (options.lib_files.items) |file| {
@@ -331,7 +327,6 @@ fn evaluateSdn(
         .schema = setup.schema,
         .files = setup.files.files(),
         .base_dir = std.fs.path.dirname(path) orelse ".",
-        .io = setup.io,
         // `sdn check` also checks schema and library files.
         .builtins_by_use = true,
     });

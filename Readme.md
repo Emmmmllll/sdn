@@ -59,7 +59,7 @@ constants{
 greet: lib.function(
     params: [types.string],
     returns: types.string,
-    run: [name] => "Hi, $name",
+    is: [name] => "Hi, $name",
 ),
 
 /// this is a function definition without implementation

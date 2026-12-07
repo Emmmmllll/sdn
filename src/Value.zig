@@ -110,7 +110,7 @@ pub const Unit = struct {
 pub const Type = struct {
     kind: Kind,
     doc: []const u8 = "",
-    /// The name of a named type like `Execution`, used in messages.
+    /// The name of a named type like `DataSource`, used in messages.
     name: []const u8 = "",
 
     pub const any: Type = .{ .kind = .any };

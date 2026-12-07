@@ -276,7 +276,6 @@ const Generator = struct {
         const out = g.w();
         // Named types of the `types` library.
         if (t == &schema.data_source) return out.writeAll("types.DataSource");
-        if (t == &schema.execution) return out.writeAll("types.Execution");
         switch (t.kind) {
             .any => try out.writeAll("types.any"),
             .bool => try out.writeAll("types.bool"),
@@ -389,8 +388,7 @@ test "generated std is a valid library file" {
     // It loads as a library file with the same members.
     var types_lib = try schema.createTypesLibrary(testing.allocator);
     defer types_lib.deinit(testing.allocator);
-    const lib_state: libfile.Lib = .{};
-    var lib_lib = try lib_state.library(testing.allocator);
+    var lib_lib = try libfile.createLibLibrary(testing.allocator);
     defer lib_lib.deinit(testing.allocator);
     var message: []const u8 = "";
     const source = try a.dupeSentinel(u8, result.text, 0);

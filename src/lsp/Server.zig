@@ -23,7 +23,7 @@ transport: *lsp.Transport,
 libraries: []const sdn.Library.Named,
 schema: ?*const sdn.Type,
 /// `types` and `lib`, for generating their library files.
-builtins: struct { types: sdn.Library, lib: sdn.Library, lib_state: sdn.libfile.Lib },
+builtins: struct { types: sdn.Library, lib: sdn.Library },
 /// Open documents by URI. Keys and documents are owned.
 documents: std.StringArrayHashMapUnmanaged(*ide.Document) = .empty,
 encoding: offsets.Encoding = .@"utf-16",
@@ -45,9 +45,8 @@ pub fn run(gpa: Allocator, io: std.Io, transport: *lsp.Transport, options: Optio
         .transport = transport,
         .libraries = options.libraries,
         .schema = options.schema,
-        .builtins = .{ .types = try sdn.createTypesLibrary(gpa), .lib = undefined, .lib_state = .{ .io = io } },
+        .builtins = .{ .types = try sdn.createTypesLibrary(gpa), .lib = try sdn.libfile.createLibLibrary(gpa) },
     };
-    server.builtins.lib = try server.builtins.lib_state.library(gpa);
     defer server.deinit();
     try lsp.basic_server.run(io, gpa, transport, &server, std.log.err);
 }
@@ -229,7 +228,6 @@ fn setDocument(server: *Server, arena: Allocator, uri: []const u8, text: []const
         .schema = server.schema,
         .files = .{ .context = server, .read = readFile },
         .base_dir = base_dir,
-        .io = server.io,
         .builtins_by_use = true,
     });
     errdefer doc.deinit();

@@ -5,9 +5,7 @@
 //!     use types
 //!
 //!     /// Greets someone.
-//!     greet: lib.function{ params: [types.string], returns: types.string, run: [name] => "Hello, $name" }
-//!     /// The installed version.
-//!     version: lib.function{ returns: types.string, run: .shell("git", "describe") }
+//!     greet: lib.function{ params: [types.string], returns: types.string, is: [name] => "Hello, $name" }
 //!     /// Only implemented by the program that uses this library.
 //!     hash: lib.function{ params: [types.string], returns: types.string }
 //!     pi: 3.14159
@@ -19,10 +17,10 @@
 //! Objects become namespaces (nested libraries), other values constants.
 //! A function's doc is its `doc` option or else the field's `///` comment.
 //!
-//! `run` is how a declared function is executed: a function value (a lambda,
-//! or e.g. from another library like `lua.execution{ ... }`) or
-//! `.shell(parts...)` with fixed strings and numbers. Without `run`, calls
-//! give a value of the `returns` type that is only known when the program runs.
+//! `is` is what a declared function does: a lambda (or another function
+//! value). Without it, calls give a value of the `returns` type that is only
+//! known when the program runs; the program implements the function. Running
+//! commands or other OS access is up to the programs that use SDN.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -42,22 +40,23 @@ const Function = value_types.Function;
 const Context = value_types.Context;
 const Error = value_types.Error;
 
-/// The state of the `lib` library. Must outlive the library it creates.
-pub const Lib = struct {
-    /// Runs `.shell(...)` executions. Without it they fail.
-    io: ?std.Io = null,
+/// The `lib` library: `lib.function`, `lib.unit`, `lib.namespace`.
+pub fn createLibLibrary(gpa: Allocator) Allocator.Error!Library {
+    var lib: Library = .{ .doc = "Declares the members of a library file." };
+    errdefer lib.deinit(gpa);
+    try lib.put(gpa, "function", .{ .function = &function_fn },
+        \\`function{ params: [T, ...], returns: T, doc: "...", is: [x, ...] => ... }` declares a function.
+        \\`is` is a lambda; without it, results are only known when the program runs.
+    );
+    try lib.put(gpa, "unit", .{ .function = &unit_fn }, "`unit{ dimension: \"length\", factor: 0.001 }` declares a unit; `factor` is in base units.");
+    try lib.put(gpa, "namespace", .{ .function = &namespace_fn }, "`namespace{ value: v, members{ ... } }`: a namespace that is also a value.");
+    return lib;
+}
 
-    pub fn library(self: *const Lib, gpa: Allocator) Allocator.Error!Library {
-        var lib: Library = .{ .doc = "Declares the members of a library file." };
-        errdefer lib.deinit(gpa);
-        try lib.addFunction(gpa, "function", .{ .call = makeFunction, .userdata = @constCast(self), .params = &.{&function_options}, .returns = &.any },
-            \\`function{ params: [T, ...], returns: T, doc: "...", run: ... }` declares a function.
-            \\`run` is a function like `[x] => ...` or `.shell("cmd", ...)`; without it, results are only known when the program runs.
-        );
-        try lib.put(gpa, "unit", .{ .function = &unit_fn }, "`unit{ dimension: \"length\", factor: 0.001 }` declares a unit; `factor` is in base units.");
-        try lib.put(gpa, "namespace", .{ .function = &namespace_fn }, "`namespace{ value: v, members{ ... } }`: a namespace that is also a value.");
-        return lib;
-    }
+const function_fn: Function = .{
+    .call = makeFunction,
+    .params = &.{&function_options},
+    .returns = &.any,
 };
 
 const unit_fn: Function = .{
@@ -78,13 +77,14 @@ const optional_float: Type = .optional(&.float);
 const list_of_types: Type = .list(&.type);
 const optional_type: Type = .optional(&.type);
 const optional_list: Type = .optional(&list_of_types);
-const optional_execution: Type = .optional(&schema.execution);
+const any_function: Type = .function(.{});
+const optional_function: Type = .optional(&any_function);
 
 const function_options: Type = .{ .kind = .{ .@"struct" = &.{
     .{ .name = "params", .type = &optional_list, .doc = "The parameter types, e.g. `[types.string, types.int]`. Default: none." },
     .{ .name = "returns", .type = &optional_type, .doc = "The result type. Default: any value. `types.nothing` makes it a function that can only be called in a `use` directive." },
     .{ .name = "doc", .type = &optional_string, .doc = "The documentation. Default: the field's `///` comments." },
-    .{ .name = "run", .type = &optional_execution, .doc = "How the function runs: a function value like `[x] => ...` or `.shell(\"cmd\", ...)`. Without it, results are only known when the program runs." },
+    .{ .name = "is", .type = &optional_function, .doc = "What the function does: a lambda like `[x] => x * 2`, called with the checked arguments. Without it, results are only known when the program runs." },
 } } };
 const unit_options: Type = .{ .kind = .{ .@"struct" = &.{
     .{ .name = "dimension", .type = &.string, .doc = "What the unit measures, e.g. `\"length\"`. Units of the same dimension convert into each other." },
@@ -102,14 +102,8 @@ const namespace_options: Type = .{ .kind = .{ .@"struct" = &.{
 const Declared = struct {
     params: []const *const Type,
     returns: *const Type,
-    run: Run,
-    io: ?std.Io,
-};
-
-const Run = union(enum) {
-    none,
-    function: *const Function,
-    shell: []const Value,
+    /// Null: implemented by the program.
+    is: ?*const Function,
 };
 
 fn makeFunction(ctx: *Context, args: []const Value) Error!Value {
@@ -117,44 +111,23 @@ fn makeFunction(ctx: *Context, args: []const Value) Error!Value {
         params: ?[]const Value = null,
         returns: *const Type = &.any,
         doc: []const u8 = "",
-        run: ?Value = null,
+        is: ?*const Function = null,
     }, args);
-    const lib: *const Lib = @ptrCast(@alignCast(ctx.userdata.?));
     var params: []const *const Type = &.{};
-    var run: Run = .none;
     if (arg.params) |arg_list| {
         const list = try ctx.arena.alloc(*const Type, arg_list.len);
         for (arg_list, list) |item, *out| out.* = try ctx.expectType(item);
         params = list;
     }
-    if (arg.run) |v| {
-        run = switch (v) {
-            .null => .none,
-            .function => |function| .{ .function = function },
-            .decl_call => |call| blk: {
-                if (!std.mem.eql(u8, call.name, "shell")) return ctx.fail("unknown execution '.{s}', expected '.shell(...)' or a function", .{call.name});
-                if (call.args.len == 0) return ctx.fail("'.shell()' needs a command", .{});
-                for (call.args) |part| switch (part) {
-                    .string, .int, .float => {},
-                    else => return ctx.fail("shell parts must be strings or numbers, found {s}", .{part.kindName()}),
-                };
-                break :blk .{ .shell = call.args };
-            },
-            else => return ctx.fail("'run' must be a function or '.shell(...)', found {s}", .{v.kindName()}),
-        };
-    }
-
     // Try a lambda with values of the parameter types: finds type errors in
     // its body and checks what it gives against `returns`.
-    if (run == .function and run.function.accepts_unknown)
-        try probe(ctx, run.function, params, arg.returns);
+    if (arg.is) |is| if (is.accepts_unknown) try probe(ctx, is, params, arg.returns);
 
     const declared = try ctx.arena.create(Declared);
     declared.* = .{
         .params = params,
         .returns = arg.returns,
-        .run = run,
-        .io = lib.io,
+        .is = arg.is,
     };
     const function = try ctx.arena.create(Function);
     function.* = .{
@@ -175,9 +148,9 @@ fn probe(ctx: *Context, function: *const Function, params: []const *const Type, 
     if (returns.kind == .nothing) return;
     switch (result) {
         .unknown => |t| if (!schema.compatible(t, returns)) {
-            return ctx.fail("'run' gives {s}, but 'returns' is {s}", .{ schema.describe(t), schema.describe(returns) });
+            return ctx.fail("'is' gives {s}, but 'returns' is {s}", .{ schema.describe(t), schema.describe(returns) });
         },
-        else => _ = try checkValue(ctx, result, returns, "result of 'run'", 0),
+        else => _ = try checkValue(ctx, result, returns, "result of 'is'", 0),
     }
 }
 
@@ -198,11 +171,8 @@ fn callDeclared(ctx: *Context, args: []const Value) Error!Value {
     }
     if (any_unknown) return .{ .unknown = declared.returns };
 
-    const result = switch (declared.run) {
-        .none => return .{ .unknown = declared.returns },
-        .function => |function| try ctx.callFunction(function, checked),
-        .shell => |parts| try runShell(ctx, declared, parts),
-    };
+    const is = declared.is orelse return .{ .unknown = declared.returns };
+    const result = try ctx.callFunction(is, checked);
     if (declared.returns.kind == .nothing) return .null;
     return checkValue(ctx, result, declared.returns, "result", 0);
 }
@@ -216,46 +186,6 @@ fn checkValue(ctx: *Context, value: Value, t: *const Type, what: []const u8, ind
     const sep = if (path.written().len != 0) ": " else "";
     if (index != 0) return ctx.fail("{s} {d}: {s}{s}{s}", .{ what, index, path.written(), sep, issues.items[0].message });
     return ctx.fail("{s}: {s}{s}{s}", .{ what, path.written(), sep, issues.items[0].message });
-}
-
-fn runShell(ctx: *Context, declared: *const Declared, parts: []const Value) Error!Value {
-    const io = declared.io orelse return ctx.fail("'.shell' needs a program that can run commands", .{});
-    var argv: std.ArrayList([]const u8) = .empty;
-    for (parts) |part| try argv.append(ctx.arena, try argText(ctx, part));
-    const result = std.process.run(ctx.arena, io, .{ .argv = argv.items }) catch |err|
-        return ctx.fail("cannot run '{s}': {t}", .{ argv.items[0], err });
-    if (!result.term.success()) {
-        return ctx.fail("'{s}' failed: {s}", .{ argv.items[0], std.mem.trim(u8, result.stderr, " \r\n") });
-    }
-    const output = std.mem.trimEnd(u8, result.stdout, "\r\n");
-    // Strings are taken as they are; other results are read as SDN values.
-    switch (declared.returns.kind) {
-        .nothing => return .null,
-        .string, .any => return .{ .string = output },
-        else => return overrides.parseValue(ctx.arena, output) catch |err| switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.InvalidValue => ctx.fail("the output '{s}' is not {s}", .{ output, schema.describe(declared.returns) }),
-        },
-    }
-}
-
-/// An argument as command-line text; lists and objects as JSON.
-fn argText(ctx: *Context, v: Value) Error![]const u8 {
-    return switch (v) {
-        .string => |s| s,
-        .null => "null",
-        .int, .float, .bool, .enum_literal, .quantity => try std.fmt.allocPrint(ctx.arena, "{f}", .{Eval.fmtScalar(v)}),
-        .list, .object => blk: {
-            var json: std.Io.Writer.Allocating = .init(ctx.arena);
-            var report: convert.Report = .{ .arena = ctx.arena };
-            convert.write(.json, v, &json.writer, &report) catch |err| switch (err) {
-                error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
-                error.Unsupported => return ctx.fail("cannot pass to a command: {s}", .{report.message}),
-            };
-            break :blk std.mem.trimEnd(u8, json.written(), "\n");
-        },
-        else => ctx.fail("{s} cannot be passed to a command", .{v.kindName()}),
-    };
 }
 
 // ---------------------------------------------------------------------------
@@ -396,15 +326,13 @@ const TestEnv = struct {
     arena: std.heap.ArenaAllocator,
     std_lib: Library,
     types_lib: Library,
-    lib_state: Lib,
     lib_lib: Library,
 
     fn init(env: *TestEnv) !void {
         env.arena = .init(testing.allocator);
         env.std_lib = try stdlib.createStdLibrary(testing.allocator);
         env.types_lib = try schema.createTypesLibrary(testing.allocator);
-        env.lib_state = .{ .io = testing.io };
-        env.lib_lib = try env.lib_state.library(testing.allocator);
+        env.lib_lib = try createLibLibrary(testing.allocator);
     }
 
     fn deinit(env: *TestEnv) void {
@@ -452,10 +380,9 @@ const tools_source =
     \\use types
     \\
     \\/// Greets someone.
-    \\greet: lib.function{ params: [types.string], returns: types.string, run: [name] => "Hello, $name" }
-    \\add: lib.function{ params: [types.int, types.int], returns: types.int, run: [a, b] => a + b }
-    \\/// Runs a command; its output is read as the result type.
-    \\answer: lib.function{ returns: types.int, run: .shell("expr", 40, "+", 2) }
+    \\greet: lib.function{ params: [types.string], returns: types.string, is: [name] => "Hello, $name" }
+    \\add: lib.function{ params: [types.int, types.int], returns: types.int, is: [a, b] => a + b }
+    \\answer: lib.function{ returns: types.int, is: [] => 42 }
     \\/// Only the program implements this.
     \\hash: lib.function{ params: [types.string], returns: types.string }
     \\pi: 3.14159
@@ -519,7 +446,7 @@ test "functions that return nothing" {
     defer env.deinit();
     const tools = try env.loadLibrary(
         \\use lib, use types
-        \\setup: lib.function{ returns: types.nothing, run: .shell("true") }
+        \\setup: lib.function{ returns: types.nothing, is: [] => null }
     );
     const ok = try env.run(tools, "use tools.setup(), a: 1");
     try testing.expectEqual(@as(usize, 0), ok.errors.len);
@@ -527,14 +454,14 @@ test "functions that return nothing" {
     try testing.expectEqualStrings("'setup' returns nothing, it can only be used as `use tools.setup...`", bad.errors[0].message);
 }
 
-test "lambdas as run" {
+test "lambdas as is" {
     var env: TestEnv = undefined;
     try env.init();
     defer env.deinit();
     const tools = try env.loadLibrary(
         \\use lib, use types
-        \\greet: lib.function{ params: [types.string], returns: types.string, run: [name] => "Hello, $name" }
-        \\broken: lib.function{ params: [types.int], returns: types.int, run: [n] => 10 / n }
+        \\greet: lib.function{ params: [types.string], returns: types.string, is: [name] => "Hello, $name" }
+        \\broken: lib.function{ params: [types.int], returns: types.int, is: [n] => 10 / n }
     );
     // Called from another document than the one that defines the lambda.
     const ok = try env.run(tools, "use tools, a: tools.greet(\"SDN\")");
@@ -549,11 +476,11 @@ test "lambdas as run are checked against params and returns" {
     try env.init();
     defer env.deinit();
     const cases = [_]struct { []const u8, []const u8 }{
-        .{ "run: [n] => n + \"x\"", "cannot apply '+' to an integer and a string" },
-        .{ "run: [n] => n * 2", "'run' gives an integer, but 'returns' is a string" },
-        .{ "run: [n] => n > 1", "'run' gives a bool, but 'returns' is a string" },
-        .{ "run: [n] => !n", "'!' needs a bool, found an integer" },
-        .{ "run: [a, b] => a", "the function expects 2 argument(s), found 1" },
+        .{ "is: [n] => n + \"x\"", "cannot apply '+' to an integer and a string" },
+        .{ "is: [n] => n * 2", "'is' gives an integer, but 'returns' is a string" },
+        .{ "is: [n] => n > 1", "'is' gives a bool, but 'returns' is a string" },
+        .{ "is: [n] => !n", "'!' needs a bool, found an integer" },
+        .{ "is: [a, b] => a", "the function expects 2 argument(s), found 1" },
     };
     for (cases) |case| {
         const source = try std.fmt.allocPrintSentinel(env.arena.allocator(), "use lib, use types\nf: lib.function{{ params: [types.int], returns: types.string, {s} }}", .{case[0]}, 0);
@@ -565,7 +492,7 @@ test "lambdas as run are checked against params and returns" {
         }
     }
     // Fine: a string, and `$n` makes one.
-    _ = try env.loadLibrary("use lib, use types\nf: lib.function{ params: [types.int], returns: types.string, run: [n] => \"$n\" }");
+    _ = try env.loadLibrary("use lib, use types\nf: lib.function{ params: [types.int], returns: types.string, is: [n] => \"$n\" }");
 }
 
 test "errors in library files" {
@@ -575,8 +502,8 @@ test "errors in library files" {
     const a = env.arena.allocator();
     const libs = try env.libraries(&.{});
     var message: []const u8 = "";
-    try testing.expectError(error.InvalidLibrary, load(a, "use lib, use types, f: lib.function{ params: [types.int], run: .shell(\"x\", .arg(0)) }", "t.sdn", libs, &message));
-    try testing.expectEqualStrings("t.sdn:1:24: shell parts must be strings or numbers, found a decl literal call", message);
-    try testing.expectError(error.InvalidLibrary, load(a, "use lib, f: lib.function{ run: 1 }", "t.sdn", libs, &message));
-    try testing.expectEqualStrings("t.sdn:1:13: 'run' must be a function or '.shell(...)', found an integer", message);
+    try testing.expectError(error.InvalidLibrary, load(a, "use lib, f: lib.function{ is: 1 }", "t.sdn", libs, &message));
+    try testing.expectEqualStrings("t.sdn:1:13: expected a function, found an integer", message);
+    try testing.expectError(error.InvalidLibrary, load(a, "use lib, f: lib.function{ run: [] => 1 }", "t.sdn", libs, &message));
+    try testing.expectEqualStrings("t.sdn:1:13: unknown field 'run', expected 'params', 'returns', 'doc' or 'is'", message);
 }

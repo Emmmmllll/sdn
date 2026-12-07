@@ -86,7 +86,7 @@ library, CLI (`sdn`), formatter and (later) language server in Zig 0.17.
   through a binding works up to 256 levels, then a clear error.
 - In switch cases (`x => ...` before the arrow) there are no lambdas; in the
   prong value there are.
-- Lambdas are function values: usable as `run:` of `lib.function`, as
+- Lambdas are function values: usable as `is:` of `lib.function`, as
   `use` bindings/fields (converters leave them out), and as method arguments.
   `types.function{ params: [...], returns: T }` describes them in schemas
   (the parameter count is checked).
@@ -100,7 +100,7 @@ library, CLI (`sdn`), formatter and (later) language server in Zig 0.17.
   frame of arguments around it. Errors in a body are reported once, at the
   body; called from another document, the message is passed on.
 - Types: the evaluator records each lambda's first call (`Result.lambda_calls`:
-  args and result). `lib.function` calls a `run` lambda once with unknown
+  args and result). `lib.function` calls an `is` lambda once with unknown
   values of its `params` types (a probe) and checks the result against
   `returns`. Operators on unknown values are tried on a stand-in value of
   their type (`schema.sample`: int 1, float 1.0, string "", bool false), so
@@ -211,8 +211,8 @@ src/
 - Types: `any bool string int float number void`, `list(T)`, `optional(T)`,
   `map(T)` (any field names), `enum(.a, .b)`, `struct{ ... }`,
   `union{ a: T, b: types.void }`, `quantity{ unit: ..., dimension: "..." }`,
-  and the named decl-literal types `DataSource` (`.file("path")`) and
-  `Execution` (`.shell(...)` or a function value).
+  `function{ params, returns }`, and the named decl-literal type
+  `DataSource` (`.file("path")`).
 - `types.type`: the value must be a type (parameters of `list`, `map`,
   `optional`, `lib.function`'s `params`/`returns`).
 - `types.nothing`: a function returning nothing (`std.config`, or a library
@@ -264,8 +264,7 @@ use std.config{
 use lib
 use types
 /// Greets someone.               (the doc, unless `doc:` is given)
-greet: lib.function{ params: [types.string], returns: types.string, run: [name] => "Hello, $name" }
-version: lib.function{ returns: types.string, run: .shell("git", "describe") }
+greet: lib.function{ params: [types.string], returns: types.string, is: [name] => "Hello, $name" }
 /// Only implemented by the program.
 secret: lib.function{ params: [types.string], returns: types.string }
 pi: 3.14159
@@ -274,13 +273,12 @@ os: lib.namespace{ value: "linux", members{ theme: "dark" } }
 ```
 - Objects become namespaces, other values constants; `lib.unit` takes the
   field name as its name.
-- `run` (optional, default null): a lambda (`run: [name] => "Hi, $name"`),
-  a function value (e.g. from another
-  library, like a future `lua.execution{ ... }`) or `.shell(parts...)` with
-  fixed strings and numbers (no arguments; `.shell` will be replaced later).
-  Arguments are checked against `params`, results against `returns`;
-  non-string shell output is read as an SDN value.
-- Without `run`, a call gives an `unknown` value of the `returns` type.
+- `is` (optional, default null): a lambda (`is: [name] => "Hi, $name"`) or
+  another function value. Arguments are checked against `params`, results
+  against `returns`. There is no `.shell`: running commands or other OS
+  access is up to the programs that use SDN (their own libraries).
+- `createLibLibrary(gpa)` builds `lib` (stateless, no `io`).
+- Without `is`, a call gives an `unknown` value of the `returns` type.
   Unknown values flow through operators, strings and calls; `check` and the
   LSP accept them, `convert` and `sdn.eval` report them as errors. `--cmd`
   can supply an implementation for the CLI.
@@ -326,7 +324,7 @@ os: lib.namespace{ value: "linux", members{ theme: "dark" } }
   the last `use x` import, else before the first `use` directive, else after
   the `//!` comments. Root `use` aliases count too: `use math: std.math`
   offers `math.max`.
-- Hover on enum and decl literals (`.safe`, `.file(...)`, `.shell(...)`)
+- Hover on enum and decl literals (`.safe`, `.file(...)`)
   shows the form and doc from the expected type; arguments of decl literal
   calls get the form's parameter types.
 - Functions and struct fields are inserted as snippets with the closing

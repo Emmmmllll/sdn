@@ -42,8 +42,6 @@ pub const Options = struct {
     base_dir: []const u8 = ".",
     /// Don't load the libraries the document configures.
     ignore_document_libraries: bool = false,
-    /// Runs `.shell(...)` executions in configured library files.
-    io: ?std.Io = null,
 };
 
 pub const Error = Allocator.Error || error{InvalidDocument};
@@ -131,7 +129,6 @@ pub fn eval(comptime T: type, gpa: Allocator, source: [:0]const u8, options: Opt
         .ignore_document_libraries = options.ignore_document_libraries,
         .files = options.files,
         .base_dir = options.base_dir,
-        .io = options.io,
     });
     const tree = result.tree;
     if (diag) |d| {

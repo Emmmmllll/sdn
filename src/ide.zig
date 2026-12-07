@@ -231,7 +231,7 @@ pub const Document = struct {
                         const args = doc.tree.extraRange(call.args_start, call.args_end);
                         const index = std.mem.indexOfScalar(Node.Index, args, n) orelse return null;
                         const callee = doc.data(parent).lhs;
-                        // An argument of a decl literal call like `.shell(...)`:
+                        // An argument of a decl literal call like `.file(...)`:
                         // the parameter of that form of the expected type.
                         if (doc.tag(callee) == .enum_literal) {
                             break try doc.declParamType(arena, parent, index) orelse return null;
@@ -247,7 +247,7 @@ pub const Document = struct {
         return typeAt(base, reversed.items);
     }
 
-    /// The type of argument `index` of a decl literal call (`.shell(..., .arg(0))`).
+    /// The type of argument `index` of a decl literal call (`.file("x")`).
     fn declParamType(doc: *const Document, arena: Allocator, call: Node.Index, index: usize) Allocator.Error!?*const Type {
         const expected = try doc.expectedType(arena, call) orelse return null;
         const d = switch (unwrapOptional(expected).kind) {
@@ -1086,7 +1086,7 @@ pub const Document = struct {
                 try list.append(arena, .{ .label = "true", .kind = .keyword });
                 try list.append(arena, .{ .label = "false", .kind = .keyword });
             },
-            // `.file(...)`, `.shell(...)`
+            // `.file(...)`
             .decl => |d| for (d.options) |option| try list.append(arena, .{
                 .label = try std.fmt.allocPrint(arena, "{s}{s}", .{ prefix, option.name }),
                 .kind = .function,
@@ -1788,7 +1788,7 @@ test "fields of builtin functions" {
     const doc = try Document.init(testing.allocator, source, options);
     defer doc.deinit();
     const inside = std.mem.indexOf(u8, source, "int, ").? + "int, ".len;
-    try testing.expectEqualStrings("params:  doc:  run:  ", try labels(a, try doc.completions(a, inside)));
+    try testing.expectEqualStrings("params:  doc:  is:  ", try labels(a, try doc.completions(a, inside)));
     // Hover shows the option's doc.
     const hover_text = (try doc.hover(a, std.mem.indexOf(u8, source, "returns").?)).?;
     try testing.expect(std.mem.indexOf(u8, hover_text, "The result type.") != null);
@@ -1802,11 +1802,11 @@ test "fields of builtin functions" {
     defer refine_doc.deinit();
     try testing.expectEqualStrings("doc:  min:  max:  ", try labels(a, try refine_doc.completions(a, std.mem.indexOf(u8, refine_source, "int{ ").? + 5)));
 
-    // Values of a known type: `run: ` expects an Execution.
-    const run_source = "use lib\nf: lib.function{ run: }\n";
+    // Values of a known type: `is: ` expects a function.
+    const run_source = "use lib\nf: lib.function{ is: }\n";
     const run_doc = try Document.init(testing.allocator, run_source, options);
     defer run_doc.deinit();
-    try testing.expect(std.mem.startsWith(u8, try labels(a, try run_doc.completions(a, std.mem.indexOf(u8, run_source, "run: ").? + 5)), "null .shell( "));
+    try testing.expect(std.mem.startsWith(u8, try labels(a, try run_doc.completions(a, std.mem.indexOf(u8, run_source, "is: ").? + 4)), "null "));
 
     // A document: the fields of `std.config{ ... }`.
     const config_source = "use std.config{  }\n";
@@ -1847,7 +1847,7 @@ test "types of lambda parameters" {
         \\screen: lib.function{
         \\  params: [types.struct{ name: types.string, size: types.int }],
         \\  returns: types.string,
-        \\  run: [obj] => "Hi, $obj.name",
+        \\  is: [obj] => "Hi, $obj.name",
         \\}
         \\
     ;
@@ -1858,7 +1858,7 @@ test "types of lambda parameters" {
     const lambda_hover = (try lib_doc.hover(a, std.mem.indexOf(u8, lib_source, "=>").?)).?;
     try testing.expect(std.mem.indexOf(u8, lambda_hover, "- gives a string") != null);
     // Completing `obj.` while the lambda doesn't parse yet.
-    const typing = "use lib, use types\nf: lib.function{ params: [types.struct{ name: types.string }], run: [obj] => obj. }\n";
+    const typing = "use lib, use types\nf: lib.function{ params: [types.struct{ name: types.string }], is: [obj] => obj. }\n";
     const typing_doc = try Document.init(testing.allocator, typing, options);
     defer typing_doc.deinit();
     try testing.expectEqualStrings("name keys values fields ", try labels(a, try typing_doc.completions(a, std.mem.indexOf(u8, typing, "obj. ").? + 4)));
@@ -1977,11 +1977,9 @@ test "hover on decl and enum literals" {
     const a = arena.allocator();
     const options: Options = .{ .libraries = &.{.{ .name = "std", .library = &std_lib }}, .builtins_by_use = true };
 
-    const source = "use lib, use types\nf: lib.function{ run: .shell(\"echo\", \"hi\") }\nm: types.enum(.a, .b)\n";
+    const source = "use lib, use types\nm: types.enum(.a, .b)\n";
     const doc = try Document.init(testing.allocator, source, options);
     defer doc.deinit();
-    const shell = (try doc.hover(a, std.mem.indexOf(u8, source, "shell").?)).?;
-    try testing.expect(std.mem.startsWith(u8, shell, "```sdn\n.shell(any value, ...)\n```"));
 
     const config_source = "use std.config{ schema: .file(\"s.sdn\") }\n";
     const config = try Document.init(testing.allocator, config_source, options);

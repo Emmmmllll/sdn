@@ -67,8 +67,6 @@ pub const Options = struct {
     files: ?Files = null,
     /// The document's directory; the paths in `std.config` are relative to it.
     base_dir: []const u8 = ".",
-    /// Runs `.shell(...)` executions in library files.
-    io: ?std.Io = null,
     /// Recognize schema and library files by what they `use`: a file with
     /// `use lib` is a library file and gets `types` and `lib`, a file with
     /// `use types` a schema file and gets `types`. For tools that open any
@@ -116,7 +114,7 @@ pub fn analyze(arena: Allocator, source: [:0]const u8, options_in: Options) Allo
     const options = options_in;
     // Builtins a schema or library file uses come last: the program's and
     // the configured libraries win.
-    const builtins: []const Library.Named = if (options.builtins_by_use) try builtinsFor(arena, tree, options) else &.{};
+    const builtins: []const Library.Named = if (options.builtins_by_use) try builtinsFor(arena, tree) else &.{};
 
     // 1. The configuration, with the program's libraries.
     var sema = try arena.create(Sema);
@@ -177,7 +175,7 @@ fn merge(arena: Allocator, first: []const Library.Named, second: []const Library
 }
 
 /// `types` (and `lib`) if the file uses them.
-fn builtinsFor(arena: Allocator, tree: *const Ast, options: Options) Allocator.Error![]const Library.Named {
+fn builtinsFor(arena: Allocator, tree: *const Ast) Allocator.Error![]const Library.Named {
     var uses_types = false;
     var uses_lib = false;
     for (tree.rootItems()) |item| {
@@ -194,10 +192,8 @@ fn builtinsFor(arena: Allocator, tree: *const Ast, options: Options) Allocator.E
     types_lib.* = try schema.createTypesLibrary(arena);
     try libraries.append(arena, .{ .name = "types", .library = types_lib });
     if (uses_lib) {
-        const state = try arena.create(libfile.Lib);
-        state.* = .{ .io = options.io };
         const lib_lib = try arena.create(Library);
-        lib_lib.* = try state.library(arena);
+        lib_lib.* = try libfile.createLibLibrary(arena);
         try libraries.append(arena, .{ .name = "lib", .library = lib_lib });
     }
     return libraries.items;
@@ -279,10 +275,8 @@ const Config = struct {
         if (c.builtins == null) {
             const types_lib = try c.arena.create(Library);
             types_lib.* = try schema.createTypesLibrary(c.arena);
-            const state = try c.arena.create(libfile.Lib);
-            state.* = .{ .io = c.options.io };
             const lib_lib = try c.arena.create(Library);
-            lib_lib.* = try state.library(c.arena);
+            lib_lib.* = try libfile.createLibLibrary(c.arena);
             c.builtins = .{ .types = types_lib, .lib = lib_lib };
         }
         return c.builtins;
@@ -489,8 +483,6 @@ test "the showcase file with its config, library and schema" {
     const result = try analyze(arena.allocator(), @embedFile("test.sdn"), .{
         .libraries = &.{.{ .name = "std", .library = &std_lib }},
         .files = memory.files(),
-        // `lib.screen` runs `echo`.
-        .io = testing.io,
     });
     const tree = result.tree;
     for (result.config_errors) |err| std.debug.print("config: {s}\n", .{err.text});
