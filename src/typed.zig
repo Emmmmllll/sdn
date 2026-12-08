@@ -607,13 +607,13 @@ pub const Converter = struct {
                 };
                 if (created) |new| v = new.resolved();
             }
+            if (comptime hasFromSdnValue(T)) {
+                return try T.fromSdnValue(c, raw);
+            }
             if (v == .@"opaque" and v.@"opaque".type == T.sdn_type) {
                 const result = T.fromOpaque(v.@"opaque");
                 if (@typeInfo(@TypeOf(result)) != .error_union) return result;
                 return result catch |err| c.fail("cannot read {s}: {t}", .{ T.sdn_type.name, err });
-            }
-            if (comptime hasFromSdnValue(T)) {
-                return try T.fromSdnValue(c, raw);
             }
             return c.fail("expected {s}, found {s}", .{ T.sdn_type.name, v.kindName() });
         }
