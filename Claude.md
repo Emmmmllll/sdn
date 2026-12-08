@@ -483,6 +483,22 @@ os: lib.module{ value: "linux", members{ theme: "dark" } }
   implementations. `Pass.ok/report/value(path)/isKnown(path)/get(T, path,
   diag)`; `get` fails with `error.NotKnownYet` ("'build' is only known in
   a later pass", with location) if a part isn't known yet.
+- Passes are incremental: the tree is parsed once (session arena in the
+  `Document`); `analysis.resolve` (config + sema) runs again only when the
+  libraries change (names or `*Module` pointers, or `doc.reset()`), and
+  then all values are dropped. Otherwise `Eval.State.evaluate` keeps
+  `field`/`use` slots that are done and not tainted; failed slots and
+  tainted ones are evaluated again. Tainted = the slot's value isn't
+  completely known (`Context.isKnown`: `.unknown`, pending opaques) or its
+  evaluation saw such a value: a function result (`Context.unknown_seen`,
+  set in `Context.callFunction` and Eval's direct call) or a tainted slot
+  it read. So a known opaque made from a pending argument is evaluated
+  again. Libraries must outlive the document and stay the same objects;
+  runners change their userdata state between passes. Values of all
+  passes live in the session arena (it grows with what is re-evaluated);
+  the schema check (`analysis.checkResult`) runs per pass in the pass
+  arena. A `Pass` stays valid until the document is freed, but its
+  `result.slots` are the shared state.
 - Pending values: an opaque value whose value view is `.unknown` (e.g. a
   dependency described but not fetched; the spec is in its userdata).
   `p.exe` is then an unknown of the view's field type, `"$p.exe"` an

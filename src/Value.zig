@@ -354,6 +354,9 @@ pub const Context = struct {
     /// The error was already reported (e.g. inside a lambda body); the
     /// caller shouldn't add another message.
     reported: bool = false,
+    /// Set when a function returns a value that isn't completely known
+    /// (`sdn.passes` re-evaluates what was computed from such values).
+    unknown_seen: ?*bool = null,
 
     /// Records an error message and returns `error.CallFailed`.
     pub fn fail(ctx: *Context, comptime fmt: []const u8, args: anytype) Error {
@@ -369,10 +372,33 @@ pub const Context = struct {
         inner.reported = false;
         inner.at = null;
         const result = function.call(&inner, args);
+        if (ctx.unknown_seen) |seen| if (!seen.*) if (result) |v| {
+            if (!try ctx.isKnown(v)) seen.* = true;
+        } else |_| {};
         ctx.message = inner.message;
         if (inner.at) |at| ctx.at = at;
         ctx.reported = inner.reported;
         return result;
+    }
+
+    /// Whether `v` is completely known: no `.unknown` values in it and no
+    /// pending opaque values (whose value view is `.unknown`).
+    pub fn isKnown(ctx: *Context, v: Value) Allocator.Error!bool {
+        switch (v.resolved()) {
+            .unknown => return false,
+            .@"opaque" => |o| {
+                var inner: Context = .{ .arena = ctx.arena, .evaluator = ctx.evaluator };
+                const view = o.view(&inner) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.CallFailed => return true,
+                };
+                return if (view) |plain| ctx.isKnown(plain) else true;
+            },
+            .list => |items| for (items) |item| if (!try ctx.isKnown(item)) return false,
+            .object => |fields| for (fields) |f| if (!try ctx.isKnown(f.value)) return false,
+            else => {},
+        }
+        return true;
     }
 
     /// Copies `value` into the arena and wraps it in an opaque value of

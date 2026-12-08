@@ -69,7 +69,72 @@ pub fn evaluate(arena: Allocator, tree: *const Ast, sema: *const Sema, options: 
     };
     @memset(e.slots, .unvisited);
     @memset(e.lambda_calls, .{});
+    return evaluateAll(e);
+}
 
+/// Evaluation kept across passes (see `sdn.passes`). Each `evaluate`
+/// keeps the `field` and `use` values that are completely known and were
+/// computed only from known values; the rest (pending values, failed
+/// slots, values made from pending ones) is evaluated again, so library
+/// functions are called again only for those.
+pub const State = struct {
+    evaluator: *Evaluator,
+
+    /// Values of all passes live in `arena`. `tree`, `sema` and the
+    /// libraries must outlive the state, and the libraries must stay the
+    /// same objects (their functions are kept in values); pass state through
+    /// their userdata.
+    pub fn init(arena: Allocator, tree: *const Ast, sema: *const Sema, options: Options) Allocator.Error!State {
+        const e = try arena.create(Evaluator);
+        e.* = .{
+            .arena = arena,
+            .tree = tree,
+            .sema = sema,
+            .libraries = options.libraries,
+            .options = options,
+            .slots = try arena.alloc(Slot, tree.nodes.len),
+            .lambda_calls = try arena.alloc(LambdaCall, tree.nodes.len),
+            .tainted = try arena.alloc(bool, tree.nodes.len),
+        };
+        @memset(e.slots, .unvisited);
+        @memset(e.lambda_calls, .{});
+        @memset(e.tainted, false);
+        return .{ .evaluator = e };
+    }
+
+    /// Evaluates the document again. The result's `slots` are the state's:
+    /// the next `evaluate` changes them (values and errors stay valid).
+    pub fn evaluate(state: State) Allocator.Error!Result {
+        const e = state.evaluator;
+        for (e.slots, e.tainted) |*slot, *tainted| {
+            switch (slot.*) {
+                .done => if (!tainted.*) continue,
+                .unvisited => continue,
+                .in_progress, .failed => {},
+            }
+            slot.* = .unvisited;
+            tainted.* = false;
+        }
+        e.errors = .empty;
+        e.frame = null;
+        e.depth = 0;
+        e.directive_call = null;
+        e.unknown_seen = false;
+        return evaluateAll(e);
+    }
+
+    /// How many `field` and `use` values the next `evaluate` keeps.
+    pub fn kept(state: State) usize {
+        var count: usize = 0;
+        for (state.evaluator.slots, state.evaluator.tainted) |slot, tainted| {
+            if (slot == .done and !tainted) count += 1;
+        }
+        return count;
+    }
+};
+
+fn evaluateAll(e: *Evaluator) Allocator.Error!Result {
+    const tree = e.tree;
     const value = e.evalRoot() catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.EvalFailed => Value.null,
@@ -163,6 +228,18 @@ const Evaluator = struct {
     parents: ?[]Node.Index = null,
     lambda_calls: []LambdaCall = &.{},
     errors: std.ArrayList(Error) = .empty,
+    /// Only for a `State`: per `field`/`use` node, whether its value was
+    /// computed from a value that isn't completely known (a pending value,
+    /// or a function result that isn't known yet). Such slots are evaluated
+    /// again in the next pass, even when their own value looks known (e.g.
+    /// an opaque value made from a pending one).
+    tainted: []bool = &.{},
+    /// Whether the slot being evaluated saw such a value so far.
+    unknown_seen: bool = false,
+
+    fn context(e: *Evaluator) value_types.Context {
+        return .{ .arena = e.arena, .evaluator = e, .unknown_seen = if (e.tainted.len != 0) &e.unknown_seen else null };
+    }
 
     fn fail(e: *Evaluator, token: TokenIndex, comptime fmt: []const u8, args: anytype) EvalError {
         try e.errors.append(e.arena, .{ .token = token, .message = try std.fmt.allocPrint(e.arena, fmt, args) });
@@ -204,12 +281,20 @@ const Evaluator = struct {
             else => e.mainToken(decl),
         };
         switch (e.slots[decl]) {
-            .done => |value| return value,
+            .done => |value| {
+                if (e.tainted.len != 0 and e.tainted[decl]) e.unknown_seen = true;
+                return value;
+            },
             .failed => return error.EvalFailed,
             .in_progress => return e.fail(name_token, "'{s}' depends on itself", .{e.slice(name_token)}),
             .unvisited => {},
         }
         e.slots[decl] = .in_progress;
+        // Whether this slot sees values that aren't known, apart from the
+        // slot that needs it.
+        const outer_seen = e.unknown_seen;
+        e.unknown_seen = false;
+        defer e.unknown_seen = outer_seen or e.unknown_seen;
         const value_node = e.data(decl).lhs;
         // The call directly in a `use` directive may return nothing.
         const outer_directive = e.directive_call;
@@ -222,7 +307,7 @@ const Evaluator = struct {
         };
         // `.file(...)` meets the field's type from the schema.
         if (e.options.expected != null and e.tag(decl) == .field) if (try e.fieldType(decl)) |t| {
-            var ctx: value_types.Context = .{ .arena = e.arena, .evaluator = e };
+            var ctx = e.context();
             value = schema.resolveInits(&ctx, value, t, .keep) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.CallFailed => {
@@ -231,6 +316,15 @@ const Evaluator = struct {
                 },
             };
         };
+        if (e.tainted.len != 0) {
+            // Library members that aren't known yet (`.unknown` values) are
+            // no function results; the value itself tells.
+            if (!e.unknown_seen) {
+                var ctx = e.context();
+                if (!try ctx.isKnown(value)) e.unknown_seen = true;
+            }
+            e.tainted[decl] = e.unknown_seen;
+        }
         e.slots[decl] = .{ .done = value };
         return value;
     }
@@ -500,7 +594,7 @@ const Evaluator = struct {
     /// The value view of `value` if it is an opaque value with one, else
     /// null. `.unknown`: a pending value, only known in a later pass.
     fn plainOrNull(e: *Evaluator, value: Value, token: TokenIndex) EvalError!?Value {
-        var ctx: value_types.Context = .{ .arena = e.arena, .evaluator = e };
+        var ctx = e.context();
         const view = value.@"opaque".view(&ctx) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.CallFailed => return e.fail(token, "{s}", .{ctx.message orelse "the value view failed"}),
@@ -512,7 +606,7 @@ const Evaluator = struct {
     /// other values unchanged.
     fn plain(e: *Evaluator, value: Value, token: TokenIndex) EvalError!Value {
         if (value != .@"opaque") return value;
-        var ctx: value_types.Context = .{ .arena = e.arena, .evaluator = e };
+        var ctx = e.context();
         const view = value.@"opaque".view(&ctx) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.CallFailed => return e.fail(token, "{s}", .{ctx.message orelse "the value view failed"}),
@@ -589,7 +683,7 @@ const Evaluator = struct {
             call.* = .{ .name = callee.enum_literal, .args = args, .at = .{ .tree = e.tree, .token = e.mainToken(e.data(node).lhs) + 1 } };
             return .{ .init_call = call };
         }
-        var ctx: value_types.Context = .{ .arena = e.arena, .evaluator = e };
+        var ctx = e.context();
         // Calling a type refines it: `types.int{ min: 1 }`.
         if (callee == .type) {
             return schema.refine(&ctx, callee.type, args) catch |err| switch (err) {
@@ -625,11 +719,13 @@ const Evaluator = struct {
         // A function without declared parameters can't do anything with
         // values that are only known later.
         if (!callee.function.accepts_unknown) for (call_args) |arg| if (arg == .unknown) return unknown;
-        return callee.function.call(&ctx, call_args) catch |err| switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
+        const result = callee.function.call(&ctx, call_args) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
             // Already reported where it happened (in a lambda of this document).
-            error.CallFailed => if (ctx.reported) error.EvalFailed else e.fail(token, "{s}", .{ctx.message orelse "call failed"}),
+            error.CallFailed => return if (ctx.reported) error.EvalFailed else e.fail(token, "{s}", .{ctx.message orelse "call failed"}),
         };
+        if (e.tainted.len != 0 and !e.unknown_seen and !try ctx.isKnown(result)) e.unknown_seen = true;
+        return result;
     }
 
     // -- Numbers --------------------------------------------------------------
@@ -705,7 +801,7 @@ const Evaluator = struct {
                 // `T orelse value` in a schema: a field type with a default.
                 if (lhs == .type) {
                     const default = try e.evalValue(d.rhs);
-                    var ctx: value_types.Context = .{ .arena = e.arena, .evaluator = e };
+                    var ctx = e.context();
                     return schema.withDefault(&ctx, lhs.type, default) catch |err| switch (err) {
                         error.OutOfMemory => error.OutOfMemory,
                         error.CallFailed => e.fail(op_token, "{s}", .{ctx.message orelse "invalid default"}),
@@ -862,7 +958,7 @@ const Evaluator = struct {
             .int, .float, .bool, .enum_literal, .quantity => try text.print(e.arena, "{f}", .{fmtScalar(value)}),
             // Its format, or else its value view.
             .@"opaque" => |o| if (o.info().format) |format| {
-                var ctx: value_types.Context = .{ .arena = e.arena, .evaluator = e };
+                var ctx = e.context();
                 try text.appendSlice(e.arena, format(&ctx, o) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.CallFailed => return e.fail(token, "{s}", .{ctx.message orelse "formatting failed"}),

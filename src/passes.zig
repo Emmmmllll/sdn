@@ -1,8 +1,9 @@
 //! Reading a document in passes, for runners whose documents depend on
 //! work done between the passes (fetching dependencies, building).
 //!
-//! Each pass evaluates the whole document with the libraries of that pass.
-//! Functions a pass can't run yet return values that are only known later:
+//! The document is parsed once. Each pass evaluates it with the libraries
+//! of that pass, keeping what earlier passes already know completely (see
+//! `Document.evaluate`). Functions a pass can't run yet return values that are only known later:
 //! `.unknown` values, or opaque values whose value view is `.unknown`
 //! ("pending" values, e.g. a dependency that is described but not fetched).
 //! Everything that depends on them is only known later too, but still type
@@ -11,12 +12,14 @@
 //!     var doc = try sdn.passes.Document.init(gpa, source, .{ .schema = sdn.schemaOf(Package) });
 //!     defer doc.deinit();
 //!
-//!     var first = try doc.evaluate(&.{.{ .name = "pkg", .module = &describe_only }});
+//!     // `pkg` lives as long as `doc`; its userdata says what is fetched.
+//!     var first = try doc.evaluate(&.{.{ .name = "pkg", .module = &pkg }});
 //!     defer first.deinit();
 //!     const meta = try first.get(Meta, "meta", &diagnostics); // error.NotKnownYet if it depends on later passes
 //!     const deps = first.value("deps").?;                    // pending values: what to fetch
 //!
-//!     var second = try doc.evaluate(&.{.{ .name = "pkg", .module = &fetched }});
+//!     state.fetched = true;
+//!     var second = try doc.evaluate(&.{.{ .name = "pkg", .module = &pkg }});
 //!     defer second.deinit();
 //!     const build = try second.get([]const u8, "build", &diagnostics);
 
@@ -25,6 +28,7 @@ const Allocator = std.mem.Allocator;
 const Ast = @import("Ast.zig");
 const Module = @import("Module.zig");
 const analysis = @import("analysis.zig");
+const Eval = @import("Eval.zig");
 const stdlib = @import("stdlib.zig");
 const typed = @import("typed.zig");
 const value_types = @import("Value.zig");
@@ -49,11 +53,32 @@ pub const Document = struct {
     source: [:0]const u8,
     options: Options,
     std_lib: ?*Module,
+    /// The tree, the names and the values kept across passes.
+    session: *std.heap.ArenaAllocator,
+    tree: *const Ast,
+    resolved: ?Resolved = null,
 
-    /// Keeps a copy of `source`.
+    /// What stays valid while the libraries keep their names.
+    const Resolved = struct {
+        libraries: []const Module.Named,
+        /// Steps 1 and 2 (configuration, names).
+        analysis: analysis.Analysis,
+        /// Null if the document has syntax errors.
+        state: ?Eval.State,
+    };
+
+    /// Keeps a copy of `source` and parses it.
     pub fn init(gpa: Allocator, source: []const u8, options: Options) Allocator.Error!Document {
         const copy = try gpa.dupeSentinel(u8, source, 0);
         errdefer gpa.free(copy);
+        const session = try gpa.create(std.heap.ArenaAllocator);
+        session.* = .init(gpa);
+        errdefer {
+            session.deinit();
+            gpa.destroy(session);
+        }
+        const tree = try session.allocator().create(Ast);
+        tree.* = try Ast.parse(session.allocator(), copy);
         var std_lib: ?*Module = null;
         if (options.add_std) {
             const lib = try gpa.create(Module);
@@ -61,7 +86,7 @@ pub const Document = struct {
             lib.* = try stdlib.createStdLibrary(gpa);
             std_lib = lib;
         }
-        return .{ .gpa = gpa, .source = copy, .options = options, .std_lib = std_lib };
+        return .{ .gpa = gpa, .source = copy, .options = options, .std_lib = std_lib, .session = session, .tree = tree };
     }
 
     pub fn deinit(doc: *Document) void {
@@ -69,12 +94,30 @@ pub const Document = struct {
             lib.deinit(doc.gpa);
             doc.gpa.destroy(lib);
         }
+        doc.session.deinit();
+        doc.gpa.destroy(doc.session);
         doc.gpa.free(doc.source);
     }
 
-    /// Evaluates the document with the libraries of one pass. They must
-    /// outlive the pass.
-    pub fn evaluate(doc: *const Document, libraries: []const Module.Named) Allocator.Error!Pass {
+    /// Forgets the names and the kept values: the next pass resolves and
+    /// evaluates the whole document again. Needed when a library is
+    /// replaced by another object under the same name.
+    pub fn reset(doc: *Document) void {
+        doc.resolved = null;
+    }
+
+    /// Evaluates the document with the libraries of one pass.
+    ///
+    /// The document is parsed once. Names are resolved again only when the
+    /// libraries change (their names or `Module` pointers); otherwise the
+    /// values that are completely known stay from earlier passes, and only
+    /// the rest is evaluated again (pending values, failed fields, values
+    /// made from pending ones). So libraries must outlive the document and
+    /// keep their state in their userdata, which a runner changes between
+    /// passes; call `reset` when a library object is replaced.
+    ///
+    /// A `Pass` stays valid until the document is freed.
+    pub fn evaluate(doc: *Document, libraries: []const Module.Named) Allocator.Error!Pass {
         const arena = try doc.gpa.create(std.heap.ArenaAllocator);
         arena.* = .init(doc.gpa);
         errdefer {
@@ -85,13 +128,45 @@ pub const Document = struct {
         var all: std.ArrayList(Module.Named) = .empty;
         try all.appendSlice(a, libraries);
         if (doc.std_lib) |lib| try all.append(a, .{ .name = "std", .module = lib });
-        const result = try analysis.analyze(a, doc.source, .{
-            .libraries = all.items,
-            .schema = doc.options.schema,
-            .files = doc.options.files,
-            .base_dir = doc.options.base_dir,
-        });
+
+        if (doc.resolved == null or !sameLibraries(doc.resolved.?.libraries, all.items)) {
+            doc.resolved = null;
+            const s = doc.session.allocator();
+            const kept = try s.dupe(Module.Named, all.items);
+            for (kept) |*lib| lib.name = try s.dupe(u8, lib.name);
+            const resolved = try analysis.resolve(s, doc.tree, .{
+                .libraries = kept,
+                .schema = doc.options.schema,
+                .files = doc.options.files,
+                .base_dir = doc.options.base_dir,
+            });
+            const state: ?Eval.State = if (doc.tree.errors.len != 0) null else try .init(s, doc.tree, resolved.sema, .{
+                .libraries = resolved.libraries,
+                .expected = resolved.schema,
+            });
+            doc.resolved = .{ .libraries = kept, .analysis = resolved, .state = state };
+        }
+
+        const resolved = &doc.resolved.?;
+        var result = resolved.analysis;
+        if (resolved.state) |state| try analysis.checkResult(a, &result, try state.evaluate());
         return .{ .gpa = doc.gpa, .arena = arena, .analysis = result };
+    }
+
+    /// How many `field` and `use` values the next pass keeps (for tests
+    /// and statistics).
+    pub fn keptValues(doc: *const Document) usize {
+        const resolved = doc.resolved orelse return 0;
+        const state = resolved.state orelse return 0;
+        return state.kept();
+    }
+
+    fn sameLibraries(a: []const Module.Named, b: []const Module.Named) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |x, y| {
+            if (!std.mem.eql(u8, x.name, y.name) or x.module != y.module) return false;
+        }
+        return true;
     }
 };
 
@@ -315,4 +390,108 @@ test "problems in a pass" {
     defer diagnostics.deinit();
     try pass.report(&diagnostics);
     try testing.expectEqualStrings("cannot apply '+' to a string and an integer", diagnostics.messages.items[0].text);
+}
+
+/// Counts how often its functions run, to see what a pass evaluates again.
+const Counting = struct {
+    known_calls: usize = 0,
+    wrap_calls: usize = 0,
+    flaky_calls: usize = 0,
+    /// `flaky` fails until then.
+    ready: bool = false,
+
+    const box_type: Type = .@"opaque"("Box", "Wraps any value.", &.{}, .{});
+
+    fn state(ctx: *value_types.Context) *Counting {
+        return @ptrCast(@alignCast(ctx.userdata.?));
+    }
+
+    fn known(ctx: *value_types.Context, args: []const Value) value_types.Error!Value {
+        state(ctx).known_calls += 1;
+        return args[0];
+    }
+
+    /// A known value made from any value, also a pending one.
+    fn wrap(ctx: *value_types.Context, _: []const Value) value_types.Error!Value {
+        state(ctx).wrap_calls += 1;
+        const o = try ctx.arena.create(value_types.Opaque);
+        o.* = .{ .type = &box_type, .userdata = null };
+        return .{ .@"opaque" = o };
+    }
+
+    fn flaky(ctx: *value_types.Context, _: []const Value) value_types.Error!Value {
+        const s = state(ctx);
+        s.flaky_calls += 1;
+        if (!s.ready) return ctx.fail("not ready", .{});
+        return .{ .string = "ready" };
+    }
+
+    fn module(s: *Counting, gpa: Allocator) !Module {
+        var lib: Module = .{};
+        try lib.addFunction(gpa, "known", .{ .call = known, .userdata = s, .params = &.{&.string}, .returns = &.string }, "");
+        try lib.addFunction(gpa, "wrap", .{ .call = wrap, .userdata = s, .accepts_unknown = true, .returns = &box_type }, "");
+        try lib.addFunction(gpa, "flaky", .{ .call = flaky, .userdata = s, .params = &.{}, .returns = &.string }, "");
+        // A member only known later.
+        try lib.put(gpa, "later", .{ .unknown = &.string }, "");
+        return lib;
+    }
+};
+
+test "passes keep what is known" {
+    const gpa = testing.allocator;
+    var pkg_state: TestPkg = .{};
+    var pkg = try pkg_state.module(gpa);
+    defer pkg.deinit(gpa);
+    var counting: Counting = .{};
+    var count = try counting.module(gpa);
+    defer count.deinit(gpa);
+    const libraries: []const Module.Named = &.{ .{ .name = "pkg", .module = &pkg }, .{ .name = "count", .module = &count } };
+
+    var doc = try Document.init(gpa,
+        \\use pkg, use count
+        \\a: count.known("a")
+        \\deps{ gcc: pkg.system("gcc"), zlib: count.known("z") }
+        \\box: count.wrap(deps.gcc)
+        \\c: count.known(a)
+        \\later: count.known(count.later)
+        \\f: count.flaky()
+    , .{});
+    defer doc.deinit();
+
+    var first = try doc.evaluate(libraries);
+    defer first.deinit();
+    try testing.expect(!first.ok()); // `f` isn't ready.
+    try testing.expectEqual(@as(usize, 3), counting.known_calls); // a, deps.zlib, c
+    try testing.expectEqual(@as(usize, 1), counting.wrap_calls);
+    try testing.expectEqual(@as(usize, 1), counting.flaky_calls);
+
+    // Pass 2: `a`, `deps.zlib`, `c` and the `use` bindings are kept. `deps`
+    // (pending), `box` (made from a pending value), `later` (an unknown
+    // member) and `f` (failed) are evaluated again.
+    pkg_state.fetched = "/opt";
+    counting.ready = true;
+    var second = try doc.evaluate(libraries);
+    defer second.deinit();
+    try testing.expect(second.ok());
+    try testing.expectEqual(@as(usize, 3), counting.known_calls);
+    try testing.expectEqual(@as(usize, 2), counting.wrap_calls);
+    try testing.expectEqual(@as(usize, 2), counting.flaky_calls);
+    const gcc: *const TestPkg.Data = @ptrCast(@alignCast(second.value("deps.gcc").?.@"opaque".userdata.?));
+    try testing.expectEqualStrings("/opt/gcc", gcc.exe.?);
+    try testing.expectEqualStrings("z", try second.get([]const u8, "deps.zlib", null));
+    try testing.expectEqualStrings("ready", try second.get([]const u8, "f", null));
+    // The first pass's problems stay valid.
+    var diagnostics: typed.Diagnostics = .init(gpa);
+    defer diagnostics.deinit();
+    try first.report(&diagnostics);
+    try testing.expectEqualStrings("not ready", diagnostics.messages.items[0].text);
+
+    // Other libraries: everything is resolved and evaluated again.
+    var extra: Module = .{};
+    defer extra.deinit(gpa);
+    const more: []const Module.Named = &.{ libraries[0], libraries[1], .{ .name = "extra", .module = &extra } };
+    var third = try doc.evaluate(more);
+    defer third.deinit();
+    try testing.expect(third.ok());
+    try testing.expectEqual(@as(usize, 6), counting.known_calls);
 }

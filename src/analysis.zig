@@ -110,10 +110,24 @@ pub const Analysis = struct {
 };
 
 /// Runs all steps. Everything is allocated in `arena`.
-pub fn analyze(arena: Allocator, source: [:0]const u8, options_in: Options) Allocator.Error!Analysis {
+pub fn analyze(arena: Allocator, source: [:0]const u8, options: Options) Allocator.Error!Analysis {
     const tree = try arena.create(Ast);
     tree.* = try Ast.parse(arena, source);
-    const options = options_in;
+    var analysis = try resolve(arena, tree, options);
+    if (tree.errors.len != 0) return analysis;
+
+    const result = try Eval.evaluate(arena, tree, analysis.sema, .{
+        .libraries = analysis.libraries,
+        .expected = analysis.schema orelse options.expected,
+    });
+    try checkResult(arena, &analysis, result);
+    return analysis;
+}
+
+/// Steps 1 and 2 of `analyze` on a parsed tree: the configuration and the
+/// names. `result` is null; evaluate the document with `analysis.sema` and
+/// `analysis.libraries`, then call `checkResult`.
+pub fn resolve(arena: Allocator, tree: *const Ast, options: Options) Allocator.Error!Analysis {
     // Builtins a schema or library file uses come last: the program's and
     // the configured libraries win.
     const builtins: []const Module.Named = if (options.builtins_by_use) try builtinsFor(arena, tree) else &.{};
@@ -136,7 +150,7 @@ pub fn analyze(arena: Allocator, source: [:0]const u8, options_in: Options) Allo
         sema.* = try Sema.analyze(arena, tree, .{ .libraries = libraries });
     }
 
-    var analysis: Analysis = .{
+    return .{
         .tree = tree,
         .sema = sema,
         .result = null,
@@ -147,14 +161,15 @@ pub fn analyze(arena: Allocator, source: [:0]const u8, options_in: Options) Allo
         .schema_issues = &.{},
         .checked = null,
     };
-    if (tree.errors.len != 0) return analysis;
+}
 
-    const result = try Eval.evaluate(arena, tree, sema, .{
-        .libraries = libraries,
-        .expected = analysis.schema orelse options.expected,
-    });
+/// Step 3 of `analyze`: stores the evaluation `result` and checks it
+/// against the schema.
+pub fn checkResult(arena: Allocator, analysis: *Analysis, result: Eval.Result) Allocator.Error!void {
     analysis.result = result;
-    if (result.errors.len != 0) return analysis;
+    analysis.schema_issues = &.{};
+    analysis.checked = null;
+    if (result.errors.len != 0) return;
 
     // 3. The schema.
     if (analysis.schema) |s| {
@@ -164,7 +179,6 @@ pub fn analyze(arena: Allocator, source: [:0]const u8, options_in: Options) Allo
     } else {
         analysis.checked = result.value;
     }
-    return analysis;
 }
 
 /// `first`, then the libraries of `second` whose names `first` doesn't have.
