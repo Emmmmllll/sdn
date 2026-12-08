@@ -306,6 +306,13 @@ fn hasSdnType(comptime T: type) bool {
     };
 }
 
+fn hasFromSdnValue(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"struct", .@"union", .@"enum", .@"opaque" => @hasDecl(T, "fromSdnValue"),
+        else => false,
+    };
+}
+
 fn docOf(comptime T: type, comptime name: []const u8) []const u8 {
     if (!@hasDecl(T, "sdn_docs")) return "";
     return if (@hasField(@TypeOf(T.sdn_docs), name)) @field(T.sdn_docs, name) else "";
@@ -550,7 +557,7 @@ pub fn fromValue(comptime T: type, arena: Allocator, value: Value, diagnostics: 
     return c.convert(T, value);
 }
 
-const Converter = struct {
+pub const Converter = struct {
     arena: Allocator,
     work: Allocator,
     /// For locating fields in error messages.
@@ -563,7 +570,7 @@ const Converter = struct {
 
     const ConvertError = Error;
 
-    fn fail(c: *Converter, comptime fmt: []const u8, args: anytype) ConvertError {
+    pub fn fail(c: *Converter, comptime fmt: []const u8, args: anytype) ConvertError {
         if (c.diagnostics) |d| {
             var path: std.Io.Writer.Allocating = .init(c.work);
             Ast.formatPath(c.path.items, &path.writer) catch return error.OutOfMemory;
@@ -582,7 +589,7 @@ const Converter = struct {
         return tree.locatePath(c.path.items);
     }
 
-    fn convert(c: *Converter, comptime T: type, raw: Value) ConvertError!T {
+    pub fn convert(c: *Converter, comptime T: type, raw: Value) ConvertError!T {
         const value = raw.resolved();
         if (value == .unknown) return c.fail("the value is only known when the program runs (a library function without `is`)", .{});
         if (T == Value) return c.dupeValue(value);
@@ -604,6 +611,9 @@ const Converter = struct {
                 const result = T.fromOpaque(v.@"opaque");
                 if (@typeInfo(@TypeOf(result)) != .error_union) return result;
                 return result catch |err| c.fail("cannot read {s}: {t}", .{ T.sdn_type.name, err });
+            }
+            if (comptime hasFromSdnValue(T)) {
+                return try T.fromSdnValue(c, raw);
             }
             return c.fail("expected {s}, found {s}", .{ T.sdn_type.name, v.kindName() });
         }
@@ -724,7 +734,7 @@ const Converter = struct {
         }
     }
 
-    fn mismatch(c: *Converter, comptime expected: []const u8, found: Value) ConvertError {
+    pub fn mismatch(c: *Converter, comptime expected: []const u8, found: Value) ConvertError {
         return c.fail("expected " ++ expected ++ ", found {s}", .{found.kindName()});
     }
 
