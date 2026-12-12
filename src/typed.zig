@@ -318,8 +318,13 @@ fn docOf(comptime T: type, comptime name: []const u8) []const u8 {
     return if (@hasField(@TypeOf(T.sdn_docs), name)) @field(T.sdn_docs, name) else "";
 }
 
-/// A Zig default value as an SDN value, or null if it has none.
+/// A Zig default value as an SDN value, or null if it has none (then the
+/// field has no default in the schema).
 fn valueOf(comptime F: type, comptime v: F) ?Value {
+    if (F == Value) return v;
+    if (F == Value.Quantity) return .{ .quantity = v };
+    // An opaque type's value can't be made at compile time.
+    if (comptime hasSdnType(F) and F.sdn_type.kind == .@"opaque") return null;
     if (comptime isMap(F)) {
         var fields: [v.entries.len]Value.Field = undefined;
         for (v.entries, &fields) |e, *out| {
@@ -335,13 +340,22 @@ fn valueOf(comptime F: type, comptime v: F) ?Value {
         .float, .comptime_float => .{ .float = v },
         .@"enum" => .{ .enum_literal = @tagName(v) },
         .optional => |info| if (v) |inner| valueOf(info.child, inner) else .null,
-        .pointer => |info| if (info.size == .slice and info.child == u8) .{ .string = v } else if (info.size == .slice) blk: {
-            var items: [v.len]Value = undefined;
-            for (v, &items) |item, *out| out.* = valueOf(info.child, item) orelse break :blk null;
+        .pointer => |info| switch (info.size) {
+            .slice => if (info.child == u8) .{ .string = v } else listOf(info.child, v),
+            // E.g. `*const [3]u8`.
+            .one => switch (@typeInfo(info.child)) {
+                .array => valueOf(info.child, v.*),
+                else => null,
+            },
+            else => null,
+        },
+        .array => |info| if (info.child == u8) .{ .string = staticArray(v) } else listOf(info.child, &v),
+        .@"struct" => |info| if (info.is_tuple) blk: {
+            var items: [info.field_types.len]Value = undefined;
+            for (info.field_types, &items, 0..) |FT, *out, i| out.* = valueOf(FT, v[i]) orelse break :blk null;
             const final = items;
             break :blk .{ .list = &final };
-        } else null,
-        .@"struct" => |info| if (info.is_tuple) null else blk: {
+        } else blk: {
             var fields: [info.field_names.len]Value.Field = undefined;
             for (info.field_names, info.field_types, &fields) |name, FT, *out| {
                 out.* = .{ .name = name, .value = valueOf(FT, @field(v, name)) orelse break :blk null };
@@ -349,8 +363,34 @@ fn valueOf(comptime F: type, comptime v: F) ?Value {
             const final = fields;
             break :blk .{ .object = &final };
         },
+        .@"union" => |info| if (info.tag_type == null) null else blk: {
+            const tag = @tagName(v);
+            for (info.field_names, info.field_types) |name, FT| {
+                if (!std.mem.eql(u8, name, tag)) continue;
+                // Explicit: `.name` without payload, `{ name: value }` with one.
+                if (FT == void) break :blk if (isExplicit(F)) .{ .enum_literal = name } else null;
+                const payload = valueOf(FT, @field(v, name)) orelse break :blk null;
+                if (!isExplicit(F)) break :blk payload;
+                const fields: [1]Value.Field = .{.{ .name = name, .value = payload }};
+                break :blk .{ .object = &fields };
+            }
+            break :blk null;
+        },
         else => null,
     };
+}
+
+fn listOf(comptime T: type, comptime items: []const T) ?Value {
+    var values: [items.len]Value = undefined;
+    for (items, &values) |item, *out| out.* = valueOf(T, item) orelse return null;
+    const final = values;
+    return .{ .list = &final };
+}
+
+fn staticArray(comptime a: anytype) []const u8 {
+    return &struct {
+        const value = a;
+    }.value;
 }
 
 test "opaque values into Zig types" {
@@ -502,6 +542,68 @@ test "schemas from Zig types" {
         \\}
         \\
     , text);
+}
+
+test "defaults of all kinds" {
+    const test_types = @import("test_types.zig");
+    const Backend = union(enum) { none, file: []const u8 };
+    const Arg = union(enum) {
+        text: []const u8,
+        count: i64,
+        pub const sdn_explicit = false;
+    };
+    const Path = struct {
+        name: []const u8,
+        pub const sdn_type = &test_types.Path.path_type;
+        pub fn fromOpaque(o: *const value_types.Opaque) @This() {
+            const data: *const test_types.Path.Data = @ptrCast(@alignCast(o.userdata.?));
+            return .{ .name = data.name };
+        }
+    };
+    const S = struct {
+        none: Backend = .none,
+        file: Backend = .{ .file = "a.txt" },
+        arg: Arg = .{ .count = 3 },
+        args: []const Arg = &.{ .{ .text = "x" }, .{ .count = 1 } },
+        code: [2]u8 = "ab".*,
+        pair: [2]u16 = .{ 1, 2 },
+        tuple: struct { u8, []const u8 } = .{ 1, "b" },
+        any: Value = .{ .int = 7 },
+        // An opaque type: no default in the schema, Zig's default stays.
+        path: Path = .{ .name = "zig" },
+    };
+    const parsed = try eval(S, testing.allocator, "", .{});
+    defer parsed.deinit();
+    const v = parsed.value;
+    try testing.expect(v.none == .none);
+    try testing.expectEqualStrings("a.txt", v.file.file);
+    try testing.expectEqual(@as(i64, 3), v.arg.count);
+    try testing.expectEqualStrings("x", v.args[0].text);
+    try testing.expectEqual(@as(i64, 1), v.args[1].count);
+    try testing.expectEqualStrings("ab", &v.code);
+    try testing.expectEqual([2]u16{ 1, 2 }, v.pair);
+    try testing.expectEqualStrings("b", v.tuple[1]);
+    try testing.expectEqual(@as(i64, 7), v.any.int);
+    try testing.expectEqualStrings("zig", v.path.name);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const text = try @import("libgen.zig").generateSchema(arena.allocator(), schemaOf(S), &.{});
+    for ([_][]const u8{
+        "orelse .none",
+        "orelse { file: \"a.txt\" }",
+        "orelse 3\n",
+        "orelse [ \"x\", 1 ]",
+        "orelse \"ab\"",
+        "orelse [ 1, 2 ]",
+        "orelse [ 1, \"b\" ]",
+        "orelse 7",
+    }) |expected| {
+        if (std.mem.indexOf(u8, text, expected) == null) {
+            std.debug.print("missing `{s}` in:\n{s}\n", .{ expected, text });
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 test "maps" {
