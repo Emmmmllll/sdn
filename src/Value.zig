@@ -452,7 +452,7 @@ pub const Context = struct {
                 ctx.expectTuple(T, try ctx.expectList(val))
             else
                 ctx.expectStruct(T, try ctx.expectObject(val)),
-
+            .@"enum" => return try ctx.expectEnum(T, val),
             else => @compileError("Type " ++ @typeName(T) ++ " is not supported here"),
         };
     }
@@ -553,6 +553,15 @@ pub const Context = struct {
             .object => |v| v,
             else => ctx.fail("expected object, found {s}", .{value.kindName()}),
         };
+    }
+
+    pub fn expectEnum(ctx: *Context, E: type, value: Value) Error!E {
+        return switch (value.resolved()) {
+            .enum_literal => |lit| std.meta.stringToEnum(E, lit) 
+                orelse ctx.fail("invalid enum value '{s}'", .{lit}),
+            else => ctx.fail("expected enum value, found {s}", .{value.kindName()}),
+        };
+
     }
 
     pub fn expectOptional(ctx: *Context, value: Value) Error!?Value {
