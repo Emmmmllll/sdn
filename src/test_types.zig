@@ -28,9 +28,11 @@ pub const Path = struct {
         &.{.{ .name = "file", .value = .{ .function = &file_fn }, .doc = "A file path." }},
         .{
             .methods = &.{.{ .name = "join", .value = .{ .function = &join_fn } }},
-            .value = view,
             .value_type = &view_type,
-            .format = format,
+            .coercions = &.{
+                .to(&view_type, view),
+                .to(&.string, format),
+            },
         },
     );
     const file_fn: value_types.Function = .{ .call = file, .params = &.{&.string}, .returns = &path_type };
@@ -84,25 +86,27 @@ pub const Path = struct {
     }
 
     fn open(ctx: *value_types.Context, args: []const Value) value_types.Error!Value {
-        if (args[0] != .@"opaque") return ctx.fail("expected a Path, found {s}", .{args[0].kindName()});
-        return .{ .string = try format(ctx, args[0].@"opaque") };
+        const val = try ctx.expectSingleArgValue(args);
+        if (val != .@"opaque") return ctx.fail("expected a Path, found {s}", .{val.kindName()});
+        return try format(ctx, val);
     }
 
     fn later(_: *value_types.Context, _: []const Value) value_types.Error!Value {
         return .{ .unknown = &path_type };
     }
 
-    fn view(ctx: *value_types.Context, self: *const value_types.Opaque) value_types.Error!Value {
-        const data = dataOf(self);
+    fn view(ctx: *value_types.Context, val: Value) value_types.Error!Value {
+        const data = dataOf(val.@"opaque");
         const fields = try ctx.arena.alloc(Value.Field, 2);
         fields[0] = .{ .name = "dir", .value = .{ .string = data.dir } };
         fields[1] = .{ .name = "name", .value = .{ .string = data.name } };
         return .{ .object = fields };
     }
 
-    fn format(ctx: *value_types.Context, self: *const value_types.Opaque) value_types.Error![]const u8 {
-        const data = dataOf(self);
-        return std.fmt.allocPrint(ctx.arena, "{s}/{s}", .{ data.dir, data.name });
+    fn format(ctx: *value_types.Context, val: Value) value_types.Error!Value {
+        const data = dataOf(val.@"opaque");
+        const s = try std.fmt.allocPrint(ctx.arena, "{s}/{s}", .{ data.dir, data.name });
+        return .{ .string = s };
     }
 
     pub fn module(gpa: Allocator) !Module {

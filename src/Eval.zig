@@ -629,6 +629,10 @@ const Evaluator = struct {
             .@"struct" => |fields| for (fields) |f| {
                 if (std.mem.eql(u8, f.name, name)) return .{ .unknown = f.type };
             },
+            // The payload, if the field is the one that is set.
+            .@"union" => |fields| if (t.explicit) for (fields) |f| {
+                if (std.mem.eql(u8, f.name, name)) return .{ .unknown = f.type };
+            },
             .@"opaque" => |*info| {
                 if (info.findMethod(name)) |m| if (m.value == .function) return .{ .unknown = try e.signatureOf(m.value.function) };
                 if (info.value_type) |vt| return e.unknownMember(vt, name);
@@ -644,7 +648,7 @@ const Evaluator = struct {
         switch (base) {
             .unknown => |t| return e.unknownMember(t, name),
             // `T.file`: an init of the type.
-            .type => |t| if (t.findInit(name)) |init| return init.value,
+            .type => |t| if (t.findInitDecl(name)) |init| return init.value,
             .@"opaque" => |o| {
                 // Methods get the value as their first argument.
                 if (o.info().findMethod(name)) |m| {
@@ -656,6 +660,11 @@ const Evaluator = struct {
             },
             .object => |fields| for (fields) |field| {
                 if (std.mem.eql(u8, field.name, name)) return field.value;
+            },
+            // `u.num` of `.num(5)`: the payload of the field that is set.
+            .@"union" => |u| {
+                if (std.mem.eql(u8, u.name, name)) return u.val.*;
+                return e.fail(name_token, "the union is '.{s}', not '.{s}'", .{ u.name, name });
             },
             .module => |lib| {
                 if (lib.get(name)) |m| return m.value;
@@ -672,60 +681,83 @@ const Evaluator = struct {
 
     fn callFunction(e: *Evaluator, node: Node.Index, callee: Value, args: []const Value) EvalError!Value {
         const token = e.tree.firstToken(node);
-        if (callee == .unknown) {
-            // A method of a value only known at run time: its result type.
-            if (callee.unknown.kind == .function) if (callee.unknown.kind.function.returns) |returns| return .{ .unknown = returns };
-            return unknown;
-        }
-        // `.file(...)` waits for the type it meets to find its init.
-        if (callee == .enum_literal) {
-            const call = try e.arena.create(Value.InitCall);
-            call.* = .{ .name = callee.enum_literal, .args = args, .at = .{ .tree = e.tree, .token = e.mainToken(e.data(node).lhs) + 1 } };
-            return .{ .init_call = call };
-        }
-        var ctx = e.context();
-        // Calling a type refines it: `types.int{ min: 1 }`.
-        if (callee == .type) {
-            return schema.refine(&ctx, callee.type, args) catch |err| switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.CallFailed => e.fail(token, "{s}", .{ctx.message orelse "invalid type options"}),
-            };
-        }
-        if (callee != .function) return e.fail(token, "cannot call {s}", .{callee.kindName()});
-        ctx.userdata = callee.function.userdata;
-        if (callee.function.returns) |returns| if (returns.kind == .nothing and e.directive_call != node) {
-            const name = e.tree.tokenSlice(e.tree.lastToken(e.data(node).lhs));
-            return e.fail(token, "'{s}' returns nothing, it can only be used as `use {s}...`", .{ name, e.tree.source[e.tree.tokens.items(.start)[e.tree.firstToken(e.data(node).lhs)]..e.tree.tokens.items(.end)[e.tree.lastToken(e.data(node).lhs)]] });
-        };
-        // Declared parameters: the count must match (at least, with `rest`).
-        const rest = callee.function.rest;
-        if (callee.function.params) |params| {
-            if (rest == null and params.len != args.len) return e.fail(token, "expected {d} argument(s), found {d}", .{ params.len, args.len });
-            if (args.len < params.len) return e.fail(token, "expected at least {d} argument(s), found {d}", .{ params.len, args.len });
-        }
-        // `.file("x")` arguments meet their parameter types here.
-        const call_args = if (callee.function.params != null or rest != null) blk: {
-            const params = callee.function.params orelse &.{};
-            const resolved_args = try e.arena.dupe(Value, args);
-            for (resolved_args, 0..) |*arg, i| {
-                const param = if (i < params.len) params[i] else rest orelse break;
-                arg.* = schema.resolveInits(&ctx, arg.*, param, .fail) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.CallFailed => return e.fail(Value.SourceToken.in(ctx.at, e.tree) orelse token, "{s}", .{ctx.message orelse "init failed"}),
+        switch (callee) {
+            .unknown => |val| {
+                // A method of a value only known at run time: its result type.
+                return switch (val.kind) {
+                    .function => |func| if (func.returns) |ret| .{ .unknown = ret } else unknown,
+                    else => unknown,
                 };
-            }
-            break :blk resolved_args;
-        } else args;
-        // A function without declared parameters can't do anything with
-        // values that are only known later.
-        if (!callee.function.accepts_unknown) for (call_args) |arg| if (arg == .unknown) return unknown;
-        const result = callee.function.call(&ctx, call_args) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            // Already reported where it happened (in a lambda of this document).
-            error.CallFailed => return if (ctx.reported) error.EvalFailed else e.fail(token, "{s}", .{ctx.message orelse "call failed"}),
-        };
-        if (e.tainted.len != 0 and !e.unknown_seen and !try ctx.isKnown(result)) e.unknown_seen = true;
-        return result;
+            },
+            .enum_literal => |name| {
+                const call = try e.arena.create(Value.InitCall);
+                call.* = .{ .name = name, .args = args, .at = .{ .tree = e.tree, .token = e.mainToken(e.data(node).lhs) + 1 } };
+                return .{ .init_call = call };
+            },
+            .type => |t| {
+                var ctx = e.context();
+                return schema.refine(&ctx, t, args) catch |err| switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.CallFailed => e.fail(token, "{s}", .{ctx.message orelse "invalid type options"}),
+                };
+            },
+            .function => |func| {
+                var ctx = e.context();
+                // Calling a type refines it: `types.int{ min: 1 }`.
+                ctx.userdata = func.userdata;
+                if (func.returns) |ret| if (ret.kind == .nothing and e.directive_call != node) {
+                    const name = e.tree.tokenSlice(e.tree.lastToken(e.data(node).lhs));
+                    const src_start = e.tree.tokens.items(.start)[e.tree.firstToken(e.data(node).lhs)];
+                    const src_end = e.tree.tokens.items(.end)[e.tree.lastToken(e.data(node).lhs)];
+                    return e.fail(
+                        token,
+                        "'{s}' returns nothing, it can only be used as `use {s}...`",
+                        .{
+                            name,
+                            e.tree.source[src_start..src_end],
+                        },
+                    );
+                };
+                // Declared parameters: the count must match (at least, with `rest`).
+                if (func.params) |params| {
+                    if (func.rest == null and params.len != args.len)
+                        return e.fail(token, "expected {d} argument(s), found {d}", .{ params.len, args.len });
+                    if (args.len < params.len)
+                        return e.fail(token, "expected at least {d} argument(s), found {d}", .{ params.len, args.len });
+                }
+                // `.file("x")` arguments meet their parameter types here.
+                const call_args = if (func.params != null or func.rest != null) blk: {
+                    const params = func.params orelse &.{};
+                    const resolved_args = try e.arena.dupe(Value, args);
+                    for (resolved_args, 0..) |*arg, i| {
+                        const param_type = if (i < params.len) params[i] else func.rest orelse break;
+                        arg.* = schema.resolveInits(&ctx, arg.*, param_type, .fail) catch |err| switch (err) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            error.CallFailed => return e.fail(
+                                Value.SourceToken.in(ctx.at, e.tree) orelse token,
+                                "{s}",
+                                .{ctx.message orelse "init failed"},
+                            ),
+                        };
+                    }
+                    break :blk resolved_args;
+                } else args;
+                // A function without declared parameters can't do anything with
+                // values that are only known later.
+                if (!func.accepts_unknown) for (call_args) |arg| if (arg == .unknown) return unknown;
+                const result = func.call(&ctx, call_args) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    // Already reported where it happened (in a lambda of this document).
+                    error.CallFailed => return if (ctx.reported)
+                        error.EvalFailed
+                    else
+                        e.fail(token, "{s}", .{ctx.message orelse "call failed"}),
+                };
+                if (e.tainted.len != 0 and !e.unknown_seen and !try ctx.isKnown(result)) e.unknown_seen = true;
+                return result;
+            },
+            else => return e.fail(token, "cannot call {s}", .{callee.kindName()}),
+        }
     }
 
     // -- Numbers --------------------------------------------------------------
@@ -957,12 +989,14 @@ const Evaluator = struct {
             .string => |s| try text.appendSlice(e.arena, s),
             .int, .float, .bool, .enum_literal, .quantity => try text.print(e.arena, "{f}", .{fmtScalar(value)}),
             // Its format, or else its value view.
-            .@"opaque" => |o| if (o.info().format) |format| {
+            .@"opaque" => |o| if (o.info().findCoercion(.to, &.string)) |format| {
                 var ctx = e.context();
-                try text.appendSlice(e.arena, format(&ctx, o) catch |err| switch (err) {
+                const val = format(&ctx, .{ .@"opaque" = o }) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.CallFailed => return e.fail(token, "{s}", .{ctx.message orelse "formatting failed"}),
-                });
+                };
+                if (val != .string) return e.fail(token, "converting {s} to a string gave {s}", .{ value.kindName(), val.kindName() });
+                try text.appendSlice(e.arena, val.string);
             } else try e.formatInto(text, try e.plain(value, token), token),
             else => return e.fail(token, "{s} cannot be used in a string", .{value.kindName()}),
         }
@@ -1121,6 +1155,7 @@ pub fn eql(a_raw: Value, b_raw: Value) bool {
         },
         // Compared by their value views before; here only the same value.
         .@"opaque" => |x| x == b.@"opaque",
+        .@"union" => |x| std.mem.eql(u8, x.name, b.@"union".name) and eql(x.val.*, b.@"union".val.*),
         .module => |x| x == b.module,
         .unit => |x| x == b.unit,
     };

@@ -63,14 +63,14 @@ pub fn build(b: *std.Build) void {
     const example = b.addExecutable(.{
         .name = "example-runner",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("examples/runner.zig"),
+            .root_source_file = b.path("examples/runner/runner.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{.{ .name = "sdn", .module = mod }},
         }),
         .use_llvm = true,
     });
-    const example_step = b.step("example-runner", "Build the example runner (examples/runner.zig)");
+    const example_step = b.step("example-runner", "Build the example runner (examples/runner/runner.zig)");
     example_step.dependOn(&b.addInstallArtifact(example, .{}).step);
 
     const test_step = b.step("test", "Run tests");

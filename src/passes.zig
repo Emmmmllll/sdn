@@ -203,6 +203,12 @@ pub const Pass = struct {
         while (it.next()) |name| {
             const fields = switch (v.resolved()) {
                 .object => |fields| fields,
+                // `backend.file` of `.file("x")`: the payload, if set.
+                .@"union" => |u| {
+                    if (!std.mem.eql(u8, u.name, name)) return null;
+                    v = u.val.*;
+                    continue;
+                },
                 else => return null,
             };
             v = for (fields) |f| {
@@ -276,6 +282,11 @@ pub const Pass = struct {
                 if (try pass.firstUnknown(f.value, path)) return true;
                 _ = path.pop();
             },
+            .@"union" => |u| {
+                try path.append(a, .{ .field = u.name });
+                if (try pass.firstUnknown(u.val.*, path)) return true;
+                _ = path.pop();
+            },
             else => {},
         }
         return false;
@@ -298,7 +309,17 @@ const TestPkg = struct {
         .{ .name = "name", .type = &.string },
         .{ .name = "exe", .type = &.string },
     });
-    const package_type: Type = .@"opaque"("Package", "A package.", &.{}, .{ .value = view, .value_type = &view_type });
+    const package_type: Type = .@"opaque"(
+        "Package",
+        "A package.",
+        &.{},
+        .{
+            .value_type = &view_type,
+            .coercions = &.{
+                .to(&view_type, view),
+            },
+        },
+    );
 
     fn system(ctx: *value_types.Context, args: []const Value) value_types.Error!Value {
         const state: *const TestPkg = @ptrCast(@alignCast(ctx.userdata.?));
@@ -306,12 +327,12 @@ const TestPkg = struct {
         const data = try ctx.arena.create(Data);
         data.* = .{ .name = name, .exe = if (state.fetched) |dir| try std.fmt.allocPrint(ctx.arena, "{s}/{s}", .{ dir, name }) else null };
         const o = try ctx.arena.create(value_types.Opaque);
-        o.* = .{ .type = &package_type, .userdata = data };
+        o.* = .of(&package_type, data);
         return .{ .@"opaque" = o };
     }
 
-    fn view(ctx: *value_types.Context, self: *const value_types.Opaque) value_types.Error!Value {
-        const data: *const Data = @ptrCast(@alignCast(self.userdata.?));
+    fn view(ctx: *value_types.Context, val: Value) value_types.Error!Value {
+        const data: *const Data = @ptrCast(@alignCast(val.@"opaque".userdata.?));
         // Not fetched: pending.
         const exe = data.exe orelse return .{ .unknown = &view_type };
         const fields = try ctx.arena.alloc(Value.Field, 2);
@@ -415,7 +436,7 @@ const Counting = struct {
     fn wrap(ctx: *value_types.Context, _: []const Value) value_types.Error!Value {
         state(ctx).wrap_calls += 1;
         const o = try ctx.arena.create(value_types.Opaque);
-        o.* = .{ .type = &box_type, .userdata = null };
+        o.* = .of(&box_type, null);
         return .{ .@"opaque" = o };
     }
 

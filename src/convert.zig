@@ -216,6 +216,13 @@ const Out = struct {
                 if (std.math.isInf(f)) return w.writeAll(if (f > 0) "inf" else "-inf");
                 try writeFloat(w, f);
             },
+            .@"union" => |u| {
+                try value(out, .{
+                    .object = &.{
+                        .{ .name = u.name, .value = u.val.* },
+                    },
+                }, depth);
+            },
             .string => |s| switch (out.format) {
                 .json => try writeJsonString(w, s),
                 .zon => try w.print("\"{f}\"", .{std.zig.fmtString(s)}),

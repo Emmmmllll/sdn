@@ -42,9 +42,9 @@ const path_type: sdn.Type = .@"opaque"(
     &.{.{ .name = "file", .value = .{ .function = &file_fn }, .doc = "`.file(\"a/b.txt\")`: a file path." }},
     .{
         .methods = &.{.{ .name = "join", .value = .{ .function = &join_fn }, .doc = "`p.join(\"c\")`: a path below this one." }},
-        .value = view,
         .value_type = &view_type,
-        .format = format,
+        // The value view (`p.name`) and `"$p"`.
+        .coercions = &.{ .to(&view_type, view), .to(&.string, format) },
     },
 );
 
@@ -56,11 +56,7 @@ fn dataOf(o: *const sdn.Opaque) *const Path {
 }
 
 fn make(ctx: *sdn.CallContext, text: []const u8) sdn.CallError!sdn.Value {
-    const path = try ctx.arena.create(Path);
-    path.* = .{ .text = text };
-    const o = try ctx.arena.create(sdn.Opaque);
-    o.* = .{ .type = &path_type, .userdata = path };
-    return .{ .@"opaque" = o };
+    return .{ .@"opaque" = try ctx.makeOpaque(Path, .{ .text = text }) };
 }
 
 fn file(ctx: *sdn.CallContext, args: []const sdn.Value) sdn.CallError!sdn.Value {
@@ -72,16 +68,16 @@ fn join(ctx: *sdn.CallContext, args: []const sdn.Value) sdn.CallError!sdn.Value 
     return make(ctx, try std.fs.path.join(ctx.arena, &.{ base.text, try ctx.expectString(args[1]) }));
 }
 
-fn view(ctx: *sdn.CallContext, self: *const sdn.Opaque) sdn.CallError!sdn.Value {
-    const text = dataOf(self).text;
+fn view(ctx: *sdn.CallContext, self: sdn.Value) sdn.CallError!sdn.Value {
+    const text = dataOf(self.@"opaque").text;
     const fields = try ctx.arena.alloc(sdn.Value.Field, 2);
     fields[0] = .{ .name = "dir", .value = .{ .string = std.fs.path.dirname(text) orelse "." } };
     fields[1] = .{ .name = "name", .value = .{ .string = std.fs.path.basename(text) } };
     return .{ .object = fields };
 }
 
-fn format(_: *sdn.CallContext, self: *const sdn.Opaque) sdn.CallError![]const u8 {
-    return dataOf(self).text;
+fn format(_: *sdn.CallContext, self: sdn.Value) sdn.CallError!sdn.Value {
+    return .{ .string = dataOf(self.@"opaque").text };
 }
 
 /// What the program reads.

@@ -18,6 +18,7 @@ const schema = @import("schema.zig");
 const value_types = @import("Value.zig");
 const Value = value_types.Value;
 const Type = value_types.Type;
+const Opaque = value_types.Opaque;
 
 /// Where a member's name was written. 0-based; columns in bytes.
 pub const Position = struct {
@@ -126,8 +127,8 @@ fn collectPositions(
                     value = option_value;
                     continue;
                 }
-                // `lib.opaque{ inits{ ... }, methods{ ... }, value: types.struct{ ... } }`:
-                // `Path.inits.file`, `Path.methods.join`, `Path.value.dir`.
+                // `lib.opaque{ decls{ ... }, methods{ ... }, value: types.struct{ ... } }`:
+                // `Path.decls.file`, `Path.methods.join`, `Path.value.dir`.
                 if (tags[option_value] == .call_object) option_value = datas[option_value].rhs;
                 if (tags[option_value] != .object) continue;
                 try path.append(arena, option_name);
@@ -301,7 +302,7 @@ const Generator = struct {
         return std.mem.eql(u8, located.path, here);
     }
 
-    /// `lib.opaque{ inits{ ... }, methods{ ... }, value: T }`.
+    /// `lib.opaque{ decls{ ... }, methods{ ... }, value: T, from: [...], to: [...] }`.
     fn opaqueDeclaration(g: *Generator, t: *const Type, depth: usize) Error!void {
         const out = g.w();
         const outer = g.self;
@@ -309,11 +310,14 @@ const Generator = struct {
         defer g.self = outer;
         const info = t.kind.@"opaque";
         try out.writeAll("lib.opaque{\n");
-        for ([_][]const u8{ "inits", "methods" }) |group| {
-            const list = if (group[0] == 'i') t.inits else info.methods;
+        for ([_]enum { decls, methods }{ .decls, .methods }) |group| {
+            const list = switch (group) {
+                .decls => t.decls,
+                .methods => info.methods,
+            };
             if (list.len == 0) continue;
             try g.indent(depth + 1);
-            try out.print("{s}{{\n", .{group});
+            try out.print("{t}{{\n", .{group});
             for (list) |m| {
                 try g.docLines(m.doc, "///", depth + 2);
                 try g.indent(depth + 2);
@@ -322,7 +326,10 @@ const Generator = struct {
                 if (m.value == .function) {
                     const f = m.value.function;
                     // Inits return the type; methods get the value first.
-                    const params = if (f.params) |p| (if (group[0] == 'm' and p.len > 0) p[1..] else p) else &[_]*const Type{};
+                    const params = if (f.params) |p|
+                        (if (group == .methods and p.len > 0) p[1..] else p)
+                    else
+                        &[_]*const Type{};
                     try out.writeAll("lib.function{ params: [");
                     for (params, 0..) |p, i| {
                         try out.writeAll(if (i == 0) " " else ", ");
@@ -333,12 +340,12 @@ const Generator = struct {
                         try out.writeAll(", rest: ");
                         try g.typeExpr(r, depth + 2);
                     }
-                    if (group[0] == 'm') if (f.returns) |r| {
+                    if (group == .methods) if (f.returns) |r| {
                         try out.writeAll(", returns: ");
                         try g.typeExpr(r, depth + 2);
                     };
                     try out.writeAll(" }");
-                } else if (group[0] == 'i') {
+                } else if (group == .decls) {
                     // A constant of the type, e.g. `.default`.
                     try out.writeAll("lib.opaque_constant");
                 } else {
@@ -356,6 +363,21 @@ const Generator = struct {
             try g.typeExpr(vt, depth + 1);
             try out.writeAll(",\n");
         }
+        // The types it converts from and into; the value view is `value`.
+        for ([_]Opaque.Coercion.Kind{ .from, .to }) |kind| {
+            var first = true;
+            for (info.coercions) |c| {
+                if (c.kind != kind) continue;
+                if (kind == .to and info.value_type != null and c.type.sameAs(info.value_type.?)) continue;
+                if (first) {
+                    try g.indent(depth + 1);
+                    try out.print("{t}: [ ", .{kind});
+                } else try out.writeAll(", ");
+                first = false;
+                try g.typeExpr(c.type, depth + 1);
+            }
+            if (!first) try out.writeAll(" ],\n");
+        }
         try g.indent(depth);
         try out.writeAll("}");
     }
@@ -366,6 +388,16 @@ const Generator = struct {
             .null => try out.writeAll("null"),
             .bool => |b| try out.writeAll(if (b) "true" else "false"),
             .int => |i| try out.print("{d}", .{i}),
+            // `.num(5)`; `.none` for a field without payload.
+            .@"union" => |u| {
+                try out.writeByte('.');
+                try convert.writeSdnName(out, u.name);
+                if (u.val.* != .null) {
+                    try out.writeByte('(');
+                    try g.value(u.val.*, depth);
+                    try out.writeByte(')');
+                }
+            },
             .float => |f| if (std.math.isFinite(f)) try convert.writeFloat(out, f) else try out.writeAll("null // not finite"),
             .string => |s| try convert.writeSdnString(out, s),
             .enum_literal => |name| {
@@ -432,7 +464,7 @@ const Generator = struct {
             .type => |t| try g.typeExpr(t, depth),
             .field_type => |f| try g.fieldType(f, depth),
             .module => try out.writeAll("null // a library"),
-            .@"opaque" => |o| try out.print("null // {s}", .{o.type.name}),
+            .@"opaque" => |o| try out.print("null // {s}", .{o.typePtr().name}),
             .init_call => |call| {
                 try out.print(".{s}(", .{call.name});
                 for (call.args, 0..) |arg, i| {
@@ -554,8 +586,8 @@ const Generator = struct {
             } else if (g.type_paths.get(t)) |located| {
                 if (located.library.len != 0) try g.used_libraries.put(g.arena, located.library, {});
                 try out.writeAll(located.path);
-            // Not from a known library: only "any value" can be written (a
-            // `//` comment would swallow the rest of the line).
+                // Not from a known library: only "any value" can be written (a
+                // `//` comment would swallow the rest of the line).
             } else try out.writeAll("types.any"),
         }
     }
@@ -584,7 +616,7 @@ test "opaque types round trip through library files" {
     const result = try generate(a, "host", &host);
     try testing.expect(std.mem.indexOf(u8, result.text,
         \\Path: lib.opaque{
-        \\  inits{
+        \\  decls{
         \\    /// A file path.
         \\    file: lib.function{ params: [ types.string ] },
         \\  },
@@ -595,6 +627,7 @@ test "opaque types round trip through library files" {
         \\    dir: types.string,
         \\    name: types.string,
         \\  },
+        \\  to: [ types.string ],
         \\}
     ) != null);
     try testing.expect(std.mem.indexOf(u8, result.text, "open: lib.function{ params: [ Path ], returns: types.string }") != null);
@@ -669,7 +702,7 @@ test "generated std is a valid library file" {
     try testing.expectEqualStrings(result.text, try render.format(a, &tree, &report));
 }
 
-test "constant inits round trip as lib.opaque_constant" {
+test "constant decls round trip as lib.opaque_constant" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -680,7 +713,7 @@ test "constant inits round trip as lib.opaque_constant" {
     const builtins: []const Module.Named = &.{ .{ .name = "types", .module = &types_lib }, .{ .name = "lib", .module = &lib_lib } };
 
     const Step = struct {
-        const t: Type = .@"opaque"("Step", "", &.{.{ .name = "default", .value = .{ .@"opaque" = &.{ .type = &t } } }}, .{});
+        const t: Type = .@"opaque"("Step", "", &.{.{ .name = "default", .value = .{ .@"opaque" = &.of(&t, null) } }}, .{});
     };
     var host: Module = .{};
     defer host.deinit(testing.allocator);
@@ -688,7 +721,7 @@ test "constant inits round trip as lib.opaque_constant" {
     const result = try generate(a, "host", &host);
     try testing.expect(std.mem.indexOf(u8, result.text,
         \\Step: lib.opaque{
-        \\  inits{
+        \\  decls{
         \\    default: lib.opaque_constant,
         \\  },
         \\}
@@ -700,6 +733,6 @@ test "constant inits round trip as lib.opaque_constant" {
         return err;
     };
     const step_type = loaded.get("Step").?.value.type;
-    const default = step_type.findInit("default").?.value;
+    const default = step_type.findInitDecl("default").?.value;
     try testing.expect(default == .unknown and default.unknown == step_type);
 }

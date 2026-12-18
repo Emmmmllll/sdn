@@ -252,7 +252,7 @@ pub const Document = struct {
     fn declParamType(doc: *const Document, arena: Allocator, call: Node.Index, index: usize) Allocator.Error!?*const Type {
         const expected = try doc.expectedType(arena, call) orelse return null;
         const name = doc.tree.identifierName(doc.mainToken(doc.data(call).lhs) + 1);
-        const init_member = unwrapOptional(expected).findInit(name) orelse return null;
+        const init_member = unwrapOptional(expected).findInitDecl(name) orelse return null;
         if (init_member.value != .function) return null;
         return argType(init_member.value.function, index);
     }
@@ -289,7 +289,7 @@ pub const Document = struct {
                 const base = doc.calleeValue(doc.data(callee).lhs) orelse return null;
                 if (base != .type) return null;
                 const name = doc.tree.identifierName(doc.data(callee).rhs);
-                break :blk (base.type.findInit(name) orelse return null).value;
+                break :blk (base.type.findInitDecl(name) orelse return null).value;
             },
         };
         return value.resolved();
@@ -632,7 +632,7 @@ pub const Document = struct {
         var w: std.Io.Writer.Allocating = .init(arena);
         const out = &w.writer;
         // An init of the expected type: `.file(...)`, `.default`.
-        if (t.findInit(name)) |init_member| {
+        if (t.findInitDecl(name)) |init_member| {
             out.print("```sdn\n.{s}", .{name}) catch return error.OutOfMemory;
             if (init_member.value == .function) {
                 out.writeAll("(") catch return error.OutOfMemory;
@@ -808,8 +808,8 @@ pub const Document = struct {
         const parent = doc.parents[node];
         const value = if (parent != no_parent and (doc.tag(parent) == .call or doc.tag(parent) == .call_object) and doc.data(parent).lhs == node) parent else node;
         const t = unwrapOptional(try doc.expectedType(arena, value) orelse return null);
-        const init_member = t.findInit(name) orelse return null;
-        return doc.typePartDefinition(arena, t.initOwner(name) orelse t, "inits", name, init_member.source);
+        const init_member = t.findInitDecl(name) orelse return null;
+        return doc.typePartDefinition(arena, t.initOwner(name) orelse t, "decls", name, init_member.source);
     }
 
     /// What `x.name` names when `x` is a type (`T.file`, an init), an opaque
@@ -825,7 +825,7 @@ pub const Document = struct {
         const base = doc.data(node).lhs;
         const name = doc.tree.identifierName(doc.data(node).rhs);
         if (doc.calleeValue(base)) |v| if (v == .type) {
-            return .{ .type = v.type, .part = .{ .init = v.type.findInit(name) orelse return null }, .name = name };
+            return .{ .type = v.type, .part = .{ .init = v.type.findInitDecl(name) orelse return null }, .name = name };
         };
         const t = switch (doc.resolvePlace(doc.placeOfExpr(base, 0), 0)) {
             .type => |t| t,
@@ -849,7 +849,7 @@ pub const Document = struct {
     fn typeMemberDefinition(doc: *const Document, arena: Allocator, node: Node.Index) Allocator.Error!?Definition {
         const found = doc.typePartAt(node) orelse return null;
         return switch (found.part) {
-            .init => |m| doc.typePartDefinition(arena, found.type, "inits", found.name, m.source),
+            .init => |m| doc.typePartDefinition(arena, found.type.initOwner(found.name) orelse found.type, "decls", found.name, m.source),
             .method => |m| doc.typePartDefinition(arena, found.type, "methods", found.name, m.source),
             .value_field => |f| doc.typePartDefinition(arena, found.type, "value", found.name, f.source),
             .field => |f| if (f.source) |s| sourceDefinition(s) else null,
@@ -1267,8 +1267,18 @@ pub const Document = struct {
             .@"enum" => |names| for (names) |n| {
                 try list.append(arena, .{ .label = try std.fmt.allocPrint(arena, "{s}{s}", .{ prefix, n }), .kind = .enum_member });
             },
-            .@"union" => |union_fields| for (union_fields) |f| {
-                if (f.type.kind == .void) try list.append(arena, .{ .label = try std.fmt.allocPrint(arena, "{s}{s}", .{ prefix, f.name }), .kind = .enum_member, .documentation = f.doc });
+            // `.none` for a field without payload, `.num(5)` for the others.
+            .@"union" => |union_fields| if (t.explicit) for (union_fields) |f| {
+                if (f.type.kind == .void) {
+                    try list.append(arena, .{ .label = try std.fmt.allocPrint(arena, "{s}{s}", .{ prefix, f.name }), .kind = .enum_member, .documentation = f.doc });
+                } else try list.append(arena, .{
+                    .label = try std.fmt.allocPrint(arena, "{s}{s}(", .{ prefix, f.name }),
+                    .kind = .field,
+                    .detail = schema.describe(f.type),
+                    .documentation = f.doc,
+                    .insert_text = try std.fmt.allocPrint(arena, "{s}{s}($0)", .{ prefix, f.name }),
+                    .snippet = true,
+                });
             },
             .bool => if (!has_dot) {
                 try list.append(arena, .{ .label = "true", .kind = .keyword });
@@ -1277,14 +1287,29 @@ pub const Document = struct {
             else => {},
         }
         // Inits: `.file(`, `.default`; a union chosen by the value has the
-        // inits of its fields' types (and their enum literals).
+        // inits of its fields' types (and their enum literals), an opaque
+        // type those of the types it converts from.
         const target = unwrapOptional(t);
-        const sources: []const Type.Field = if (target.isImplicitUnion()) target.kind.@"union" else &.{.{ .name = "", .type = target }};
-        for (sources) |source| {
+        var sources: std.ArrayList(*const Type) = .empty;
+        if (target.isImplicitUnion()) {
+            for (target.kind.@"union") |f| try sources.append(arena, f.type);
+        } else try sources.append(arena, target);
+        var i: usize = 0;
+        while (i < sources.items.len) : (i += 1) {
+            const source = sources.items[i];
+            if (source.kind == .@"opaque") for (source.kind.@"opaque".coercions) |c| {
+                if (c.kind != .from) continue;
+                for (sources.items) |seen| {
+                    if (seen == c.type) break;
+                } else try sources.append(arena, c.type);
+            };
+        }
+        for (sources.items) |source_type| {
+            const source: Type.Field = .{ .name = "", .type = source_type };
             if (target.isImplicitUnion() and source.type.kind == .@"enum") for (source.type.kind.@"enum") |n| {
                 try list.append(arena, .{ .label = try std.fmt.allocPrint(arena, "{s}{s}", .{ prefix, n }), .kind = .enum_member, .detail = schema.describe(source.type) });
             };
-            for (source.type.inits) |init_member| {
+            for (source.type.decls) |init_member| {
                 const is_function = init_member.value == .function;
                 try list.append(arena, .{
                     .label = try std.fmt.allocPrint(arena, "{s}{s}{s}", .{ prefix, init_member.name, if (is_function) "(" else "" }),
@@ -1507,7 +1532,7 @@ pub const Document = struct {
         var fba: std.heap.FixedBufferAllocator = .init(&buffer);
         const expected = (doc.expectedType(fba.allocator(), node) catch return .none) orelse return .none;
         const t = unwrapOptional(expected);
-        const init_member = t.findInit(doc.tree.identifierName(doc.mainToken(literal) + 1)) orelse return .none;
+        const init_member = t.findInitDecl(doc.tree.identifierName(doc.mainToken(literal) + 1)) orelse return .none;
         return switch (init_member.value) {
             .function => |f| placeOfType(f.returns orelse return .none),
             else => |v| placeOfValue(v),
@@ -1521,7 +1546,7 @@ pub const Document = struct {
             .list => .{ .methods = .list },
             .string => .{ .methods = .string },
             .unknown => |t| placeOfType(t),
-            .@"opaque" => |o| .{ .type = o.type },
+            .@"opaque" => |o| .{ .type = o.typePtr() },
             else => .none,
         };
     }
@@ -1764,6 +1789,14 @@ pub fn writePreview(w: *std.Io.Writer, value: Value, depth: usize) std.Io.Writer
         .null => try w.writeAll("null"),
         .bool => |b| try w.writeAll(if (b) "true" else "false"),
         .int, .float, .quantity => try w.print("{f}", .{Eval.fmtScalar(value)}),
+        .@"union" => |u| {
+            try w.print(".{s}", .{u.name});
+            if (u.val.* != .null) {
+                try w.writeAll("(");
+                try writePreview(w, u.val.*, depth + 1);
+                try w.writeAll(")");
+            }
+        },
         .string => |s| {
             const shown = s[0..@min(s.len, 80)];
             try w.print("\"{f}{s}\"", .{ std.zig.fmtString(shown), if (s.len > shown.len) "…" else "" });
@@ -1804,7 +1837,7 @@ pub fn writePreview(w: *std.Io.Writer, value: Value, depth: usize) std.Io.Writer
         // Units declared with `lib.unit` get their name only when the library is loaded.
         .unit => |u| if (u.name.len != 0) try w.print("unit {s} ({s})", .{ u.name, u.dimension }) else try w.print("unit ({s})", .{u.dimension}),
         .init_call => |call| try w.print(".{s}(…)", .{call.name}),
-        .@"opaque" => |o| try w.print("{s}", .{if (o.type.name.len != 0) o.type.name else "opaque"}),
+        .@"opaque" => |o| try w.print("{s}", .{if (o.typePtr().name.len != 0) o.typePtr().name else "opaque"}),
         .type => |t| try w.print("type: {s}", .{schema.describe(t)}),
         .field_type => |f| {
             try w.print("type: {s}, default ", .{schema.describe(f.type)});
@@ -2260,7 +2293,7 @@ test "definitions of type members and schema fields" {
         .{ "./fs.sdn",
         \\use lib, use types
         \\Path: lib.opaque{
-        \\  inits{ file: lib.function{ params: [types.string] } },
+        \\  decls{ file: lib.function{ params: [types.string] } },
         \\  methods{ join: lib.function{ params: [types.string], returns: lib.self } },
         \\  value: types.struct{ dir: types.string, name: types.string },
         \\}
@@ -2320,14 +2353,14 @@ test "definitions of type members and schema fields" {
     defer host_doc.deinit();
     const generated = (try host_doc.definition(a, at(host_source, "file(\"x"))).?.generated;
     try testing.expectEqualStrings("host", generated.library);
-    try testing.expectEqualStrings("Path.inits.file", generated.member);
-    try testing.expectEqualStrings("Path.inits.file", (try host_doc.definition(a, at(host_source, "file(\"y"))).?.generated.member);
+    try testing.expectEqualStrings("Path.decls.file", generated.member);
+    try testing.expectEqualStrings("Path.decls.file", (try host_doc.definition(a, at(host_source, "file(\"y"))).?.generated.member);
     try testing.expectEqualStrings("Path.value.name", (try host_doc.definition(a, at(host_source, "name"))).?.generated.member);
     try testing.expectEqualStrings("Path.methods.join", (try host_doc.definition(a, at(host_source, "join"))).?.generated.member);
     try testing.expect(std.mem.indexOf(u8, (try host_doc.hover(a, at(host_source, "file(\"y"))).?, "(init) file(a string) -> Path") != null);
     // The generated library knows those positions.
     const text = try @import("libgen.zig").generate(a, "host", &host);
-    for ([_][]const u8{ "Path.inits.file", "Path.value.name", "Path.methods.join" }) |path| try testing.expect(text.find(path) != null);
+    for ([_][]const u8{ "Path.decls.file", "Path.value.name", "Path.methods.join" }) |path| try testing.expect(text.find(path) != null);
 }
 
 test "completion after an init call while typing" {
@@ -2517,4 +2550,31 @@ test "showcase file analyzes" {
         _ = try t.doc.definition(a, i);
         _ = try t.doc.completions(a, i);
     }
+}
+
+test "completions of converted opaque types and union fields" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const T = struct {
+        fn convert(_: *@import("Value.zig").Context, v: Value) @import("Value.zig").Error!Value {
+            return v;
+        }
+        // Converts from `DataSource`: its `.file` can be used.
+        const src: Type = .@"opaque"("Src", "", &.{}, .{ .coercions = &.{.from(&schema.data_source, convert)} });
+        const backend: Type = .@"union"("", &.{ .{ .name = "none", .type = &.void }, .{ .name = "num", .type = &.int(.{}) } });
+        const schema_type: Type = .@"struct"("", &.{ .{ .name = "src", .type = &src }, .{ .name = "b", .type = &backend } });
+    };
+    const options: Options = .{ .schema = &T.schema_type };
+    const source = "src: \nb: \n";
+    const doc = try Document.init(testing.allocator, source, options);
+    defer doc.deinit();
+    var labels: std.ArrayList(u8) = .empty;
+    for (try doc.completions(a, std.mem.indexOf(u8, source, "\nb").?)) |item| try labels.print(a, "{s} ", .{item.label});
+    try testing.expect(std.mem.indexOf(u8, labels.items, ".file(") != null);
+    labels.clearRetainingCapacity();
+    const items = try doc.completions(a, source.len - 1);
+    for (items) |item| try labels.print(a, "{s} ", .{item.label});
+    try testing.expect(std.mem.startsWith(u8, labels.items, ".none .num( "));
+    try testing.expectEqualStrings(".num($0)", items[1].insert_text.?);
 }

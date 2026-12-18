@@ -20,6 +20,9 @@ pub const Value = union(enum) {
     function: *const Function,
     module: *const Module,
     unit: *const Unit,
+    /// A value of an explicit union: `.name(value)` (or `{ name: value }`
+    /// after the schema check). `val` is null for a field without payload.
+    @"union": Union,
     /// `.name(args)` or `.name{ ... }` where the type isn't known yet: a
     /// call of the init `name` of the type the value meets later (a
     /// function parameter, the schema, or a Zig type in `sdn.eval`).
@@ -34,6 +37,11 @@ pub const Value = union(enum) {
     /// A value of this type that is only known when the program runs, e.g.
     /// the result of a library function declared without `is`.
     unknown: *const Type,
+
+    pub const Union = struct {
+        name: []const u8,
+        val: *const Value,
+    };
 
     pub const InitCall = struct {
         name: []const u8,
@@ -96,8 +104,9 @@ pub const Value = union(enum) {
             .function => "a function",
             .module => "a module",
             .unit => "a unit",
+            .@"union" => "a union",
             .init_call => "an init call without a known type",
-            .@"opaque" => |o| if (o.type.name.len != 0) o.type.name else "an opaque value",
+            .@"opaque" => |o| if (o.typePtr().name.len != 0) o.typePtr().name else "an opaque value",
             .type => "a type",
             .field_type => "a type with a default",
             .unknown => "a value only known at run time",
@@ -134,7 +143,7 @@ pub const Type = struct {
     /// Ways to create a value of this type, used like Zig's decl literals:
     /// `.file("x")` where the type is expected, or `T.file("x")`. A function
     /// is called with the arguments; another value is a constant (`.default`).
-    inits: []const Member = &.{},
+    decls: []const Member = &.{},
     /// For unions: false means the value is one of the field types and the
     /// field is chosen by the value (`"x"` or `.file("x")`), not named
     /// (`{ string: "x" }`). The fields' inits are the union's inits.
@@ -157,22 +166,44 @@ pub const Type = struct {
         end_column: u32,
     };
 
-    pub fn findInit(t: *const Type, name: []const u8) ?*const Member {
-        for (t.inits) |*init| if (std.mem.eql(u8, init.name, name)) return init;
+    pub fn findInitDecl(t: *const Type, name: []const u8) ?*const Member {
+        for (t.decls) |*init| if (std.mem.eql(u8, init.name, name)) return init;
         if (t.isImplicitUnion()) for (t.kind.@"union") |f| {
-            if (f.type.findInit(name)) |init| return init;
+            if (f.type.findInitDecl(name)) |init| return init;
+        };
+        // An opaque type converts from other types: their inits too
+        // (`schema.resolveInit` converts the result).
+        if (t.kind == .@"opaque") for (t.kind.@"opaque".coercions) |c| {
+            if (c.kind != .from or c.type == t) continue;
+            if (c.type.findInitDecl(name)) |init| return init;
         };
         return null;
     }
 
-    /// The type that declares the init `name`: `t`, or for a union chosen by
-    /// the value the field type that has it.
+    /// The type that declares the init `name`: `t`, for a union chosen by
+    /// the value the field type that has it, for an opaque type a type it
+    /// converts from.
     pub fn initOwner(t: *const Type, name: []const u8) ?*const Type {
-        for (t.inits) |init| if (std.mem.eql(u8, init.name, name)) return t;
+        for (t.decls) |init| if (std.mem.eql(u8, init.name, name)) return t;
         if (t.isImplicitUnion()) for (t.kind.@"union") |f| {
             if (f.type.initOwner(name)) |owner| return owner;
         };
+        if (t.kind == .@"opaque") for (t.kind.@"opaque".coercions) |c| {
+            if (c.kind != .from or c.type == t) continue;
+            if (c.type.initOwner(name)) |owner| return owner;
+        };
         return null;
+    }
+
+    /// The same type: the same pointer, or plain types of the same kind
+    /// (`&.string` of a program and `types.string` of a library file).
+    pub fn sameAs(a: *const Type, b: *const Type) bool {
+        if (a == b) return true;
+        return switch (a.kind) {
+            .bool, .string, .float, .number, .void, .type, .any => std.meta.activeTag(a.kind) == std.meta.activeTag(b.kind),
+            .int => |x| b.kind == .int and x.min == b.kind.int.min and x.max == b.kind.int.max,
+            else => false,
+        };
     }
 
     /// A union whose field is chosen by the value (`explicit: false`).
@@ -238,8 +269,8 @@ pub const Type = struct {
     pub const IntConstraints = struct { min: ?i64 = null, max: ?i64 = null };
     pub const QuantityOptions = struct { dimension: ?[]const u8 = null, unit: ?*const Unit = null };
     pub const FunctionOptions = struct { params: ?[]const *const Type = null, returns: ?*const Type = null };
-    pub fn @"opaque"(name: []const u8, doc: []const u8, inits: []const Member, behavior: Opaque.Info) Type {
-        return .{ .kind = .{ .@"opaque" = behavior }, .name = name, .doc = doc, .inits = inits };
+    pub fn @"opaque"(name: []const u8, doc: []const u8, members: []const Member, behavior: Opaque.Info) Type {
+        return .{ .kind = .{ .@"opaque" = behavior }, .name = name, .doc = doc, .decls = members };
     }
     pub const Kind = union(enum) {
         any,
@@ -285,26 +316,63 @@ pub const Type = struct {
 /// read. Documents use it through the type's methods, its value view
 /// (`p.name` reads `name` from the value) and its string format (`"$p"`).
 pub const Opaque = struct {
+    /// An opaque type. A pointer to the type, not to its `Info`, so a
+    /// type can declare constants of itself: `.{ .@"opaque" = &.of(&t, null) }`
+    /// inside `t`'s own declaration.
     type: *const Type,
     userdata: ?*anyopaque = null,
+
+    /// A value of the opaque type `t`.
+    pub fn of(t: *const Type, userdata: ?*anyopaque) Opaque {
+        return .{ .type = t, .userdata = userdata };
+    }
+
+    /// Converts a value into the opaque type (`from`: a string where a
+    /// `Source` is expected) or the opaque value into another type (`to`:
+    /// the value view, `"$x"`, a parameter of that type).
+    pub const Coercion = struct {
+        coerce: *const Coercion.Fn,
+        type: *const Type,
+        kind: Kind,
+
+        /// Gets the value to convert: for `to`, the opaque value.
+        pub const Fn = fn (ctx: *Context, from: Value) Error!Value;
+        pub const Kind = enum { from, to };
+
+        pub fn from(t: *const Type, func: *const Coercion.Fn) Coercion {
+            return .{ .kind = .from, .type = t, .coerce = func };
+        }
+
+        pub fn to(t: *const Type, func: *const Coercion.Fn) Coercion {
+            return .{ .kind = .to, .type = t, .coerce = func };
+        }
+    };
 
     pub const Info = struct {
         /// Called with the receiver as the first argument: `p.join("x")`.
         methods: []const Type.Member = &.{},
+        coercions: []const Coercion = &.{},
         /// How the value looks as plain data: for field access, output,
         /// `==` and sorting. Without it, the value can't be used as data.
-        value: ?*const fn (ctx: *Context, self: *const Opaque) Error!Value = null,
-        /// The type of what `value` returns, so editors and checks know it
-        /// without calling `value`.
+        /// `coercions` needs a `.to(value_type, ...)` that makes it.
         value_type: ?*const Type = null,
-        /// The text for `"$p"`. Without it, the value view is used.
-        format: ?*const fn (ctx: *Context, self: *const Opaque) Error![]const u8 = null,
 
         pub fn findMethod(self: *const Info, name: []const u8) ?*const Type.Member {
             for (self.methods) |*m| if (std.mem.eql(u8, m.name, name)) return m;
             return null;
         }
+
+        /// The coercion of `kind` for `t`. Plain types (string, bool,
+        /// numbers) match by kind, others by pointer.
+        pub fn findCoercion(self: *const Info, kind: Coercion.Kind, t: *const Type) ?*const Coercion.Fn {
+            for (self.coercions) |c| if (c.kind == kind and c.type.sameAs(t)) return c.coerce;
+            return null;
+        }
     };
+
+    pub fn typePtr(o: *const Opaque) *const Type {
+        return o.type;
+    }
 
     pub fn info(o: *const Opaque) *const Info {
         return &o.type.kind.@"opaque";
@@ -312,8 +380,9 @@ pub const Opaque = struct {
 
     /// The value view, or null if the type has none.
     pub fn view(o: *const Opaque, ctx: *Context) Error!?Value {
-        const get = o.info().value orelse return null;
-        return try get(ctx, o);
+        const value_t = o.info().value_type orelse return null;
+        const get = o.info().findCoercion(.to, value_t) orelse return null;
+        return try get(ctx, .{ .@"opaque" = o });
     }
 };
 
@@ -396,6 +465,7 @@ pub const Context = struct {
             },
             .list => |items| for (items) |item| if (!try ctx.isKnown(item)) return false,
             .object => |fields| for (fields) |f| if (!try ctx.isKnown(f.value)) return false,
+            .@"union" => |u| return ctx.isKnown(u.val.*),
             else => {},
         }
         return true;
@@ -414,7 +484,7 @@ pub const Context = struct {
     pub fn makeOpaqueFromPtr(ctx: *Context, T: type, value: *T) Error!*Opaque {
         if (!@hasDecl(T, "sdn_type")) @compileError(@typeName(T) ++ " needs `pub const sdn_type: *const sdn.Type`");
         const o = try ctx.arena.create(Opaque);
-        o.* = .{ .type = T.sdn_type, .userdata = value };
+        o.* = .of(T.sdn_type, value);
         return o;
     }
 
@@ -446,6 +516,13 @@ pub const Context = struct {
             },
             .pointer => |info| switch (info.size) {
                 .one => @compileError("Pointer Not supported"),
+                // A list of other values: `[]const *const Type`.
+                .slice => blk: {
+                    const items = try ctx.expectList(val);
+                    const out = try ctx.arena.alloc(info.child, items.len);
+                    for (items, out) |item, *o| o.* = try expectValue(ctx, info.child, item);
+                    break :blk out;
+                },
                 else => @compileError("Type" ++ @typeName(T) ++ " is not supported"),
             },
             .@"struct" => |info| if (info.is_tuple)
@@ -557,11 +634,9 @@ pub const Context = struct {
 
     pub fn expectEnum(ctx: *Context, E: type, value: Value) Error!E {
         return switch (value.resolved()) {
-            .enum_literal => |lit| std.meta.stringToEnum(E, lit) 
-                orelse ctx.fail("invalid enum value '{s}'", .{lit}),
+            .enum_literal => |lit| std.meta.stringToEnum(E, lit) orelse ctx.fail("invalid enum value '{s}'", .{lit}),
             else => ctx.fail("expected enum value, found {s}", .{value.kindName()}),
         };
-
     }
 
     pub fn expectOptional(ctx: *Context, value: Value) Error!?Value {

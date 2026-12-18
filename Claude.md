@@ -74,8 +74,11 @@ library, CLI (`sdn`), formatter and (later) language server in Zig 0.17.
 - `if (cond) a else b`. Both branches are required.
 - `switch (x) { .a, .b => v, else => v }`. The subject is in parentheses.
 - Inits (like Zig's decl literals): `.name`, `.name(args)` and
-  `.name{ ... }` resolve against the type they meet: `Type.inits` (a
-  function is called, another value is a constant). Until then
+  `.name{ ... }` resolve against the type they meet: `Type.decls`
+  (`findInitDecl`; a function is called, another value is a constant),
+  for an explicit union its fields (`.num(5)`, `.none()`; a
+  `Value.@"union"`), for an opaque type also the decls of the types it
+  converts from (the result is converted). Until then
   `.name(args)` is a pending `Value.init_call`. They are resolved at
   function arguments with declared parameter types (also inside lists,
   maps, structs: `schema.resolveInits`), in the schema check, and in
@@ -83,32 +86,46 @@ library, CLI (`sdn`), formatter and (later) language server in Zig 0.17.
   inits are members of the type value (`host.Path.file("x")`).
 
 ### Types with behavior: opaque types
-- Only Zig libraries define them (`Type.@"opaque"(name, doc, inits,
-  .{ methods, value, value_type, format })`); SDN code uses objects.
-  Values are `Value.@"opaque"` = `Opaque{ type, userdata }`.
+- Only Zig libraries define them (`Type.@"opaque"(name, doc, decls,
+  .{ methods, value_type, coercions })`); SDN code uses objects.
+  Values are `Value.@"opaque"` = `Opaque{ type, userdata }`; make them
+  with `Opaque.of(&t, userdata)` (`typePtr()`, `info()`). The type pointer
+  (not one to its `Info`) lets a type declare constants of itself.
+- Coercions (`Opaque.Coercion`, `Fn = fn (ctx, Value) Error!Value`):
+  `.from(&T, f)` converts values of `T` into the opaque type wherever it is
+  expected (function arguments, schema fields, implicit union members:
+  `schema.coercionFor`/`schema.coerce`, also in the check); the input
+  first meets `T`, so `.from(&data_source, f)` accepts `.file("x")`.
+  `.to(&T, f)` converts the opaque value where `T` is expected.
+  `.to(value_type, f)` is the value view, `.to(&.string, f)` is `"$p"`.
+  Plain types match by kind (`Type.sameAs`), others by pointer.
+  `schema.compatible` knows both directions. Library files:
+  `lib.opaque{ from: [types.string], to: [...] }` (declared coercions give
+  unknown values of the target type; libgen writes them, without the
+  `to` of `value`).
 - Methods (only opaque types): `p.join("x")` calls the method with the
-  receiver first. Any other `p.x` reads `x` from the value view
-  (`Info.value`); `value_type` declares its type so editors and checks
-  don't need to call it (`unknown` values use it: `u.name` is an unknown
-  string).
-- `"$p"` uses `format`, else the value view. `==`, `switch` and sorting
-  compare value views. JSON/ZON and `sdn.eval` into non-`Value` Zig types
-  get the value view; without one, the value can't be converted.
+  receiver first. Any other `p.x` reads `x` from the value view;
+  `value_type` declares its type so editors and checks don't need to call
+  it (`unknown` values use it: `u.name` is an unknown string).
+- `"$p"` uses the `.to(&.string)` coercion, else the value view. `==`,
+  `switch` and sorting compare value views. JSON/ZON and `sdn.eval` into
+  non-`Value` Zig types get the value view; without one, the value can't
+  be converted.
 - `DataSource` is the first opaque type: init `file(path)`, value view the
   path (`schema.sourcePath`).
 - Library files declare opaque types (declaration only; Zig implements):
-  `Path: lib.opaque{ inits{ file: lib.function{ params: [types.string] } },
+  `Path: lib.opaque{ decls{ file: lib.function{ params: [types.string] } },
   methods{ join: lib.function{ params: [types.string], returns: lib.self } },
   value: types.struct{ ... } }`. Inits return the type, methods get the
   value first (implicitly), `lib.self` is the type inside its declaration.
   `is` is an error there. The field name becomes the type's name.
-  A constant init (a Zig `Member` whose value isn't a function, e.g.
+  A constant decl (a Zig `Member` whose value isn't a function, e.g.
   `.default`) is written `default: lib.opaque_constant` and loads as a value of the
   type only known later.
 - Zig types map to opaque SDN types with `pub const sdn_type = &t` and
   `pub fn fromOpaque(*const sdn.Opaque) T` or `!T` (an error fails the
   conversion: `cannot read Path: EmptyName`) (`sdn.eval`); `.file(...)`
-  resolves against `sdn_type`'s inits.
+  resolves against `sdn_type`'s decls.
 - `ctx.expectUnion(T, value)`: converts an argument into a tagged union like
   `sdn.eval` (by value with `sdn_explicit = false`); fails the call with the
   conversion's message.
@@ -128,11 +145,11 @@ library, CLI (`sdn`), formatter and (later) language server in Zig 0.17.
 - Declaration sites: `Type.Member.source` and `Type.Field.source`
   (`Type.Source{ path, line, column, end_column }`), set when schema files
   (`schema.annotateFields`, following `types.struct{}`, `optional(...)`,
-  `orelse`, `use` aliases) and library files (`lib.opaque` inits, methods,
+  `orelse`, `use` aliases) and library files (`lib.opaque` decls, methods,
   value fields) are loaded. Go to definition uses them for `.file`,
   `x.method`, `x.field` (value view), `T.file` and document fields declared
   by the schema; types without a file jump into the generated library
-  (`libgen` positions `Path.inits.file`, `Path.methods.join`,
+  (`libgen` positions `Path.decls.file`, `Path.methods.join`,
   `Path.value.dir`).
 - Hover on `x.dir`, `x.join`, `T.file` shows the field/method/init with
   its type and doc (`ide.typePartAt`, shared with go to definition).
@@ -247,7 +264,7 @@ examples/runner.zig  an example runner (`zig build example-runner`)
   it would point to a stack temporary.
 - Entry point: `const parsed = try sdn.eval(Config, gpa, source, .{ .libraries = ..., .add_std = true, .diagnostics = &diag })`,
   `defer parsed.deinit()`. Converts into structs (defaults, optionals as
-  null), tuples, tagged unions (`{ tag: payload }` or `.tag`; with
+  null), tuples, tagged unions (`.tag(payload)`, `{ tag: payload }` or `.tag`; with
   `pub const sdn_explicit = false` chosen by the value's type, checked at
   comptime), enums,
   slices/arrays, strings, `sdn.Value`, `sdn.Value.Quantity`, `sdn.typed.Map(V)`
@@ -295,7 +312,14 @@ examples/runner.zig  an example runner (`zig build example-runner`)
 - `union{ explicit: false, text: types.string, src: pckr.Source }`
   (`Type.explicit = false`, `Type.implicitUnion`): the value is one of the
   field types, the field is chosen by the value (`schema.memberFor`), and the
-  fields' inits are the union's (`findInit` searches them: `.file("x")`).
+  fields' inits are the union's (`findInitDecl` searches them: `.file("x")`).
+  An opaque field also takes values it converts from (after a field of the
+  value's own kind).
+- Explicit unions: `.num(5)`, `.none` / `.none()` or `{ num: 5 }`. The
+  check turns objects into `Value.@"union"{ name, val }` (`val` is `.null`
+  for a field without payload); `u.num` reads the payload in documents,
+  `Pass.value("u.num")` too. Output: `{ "num": 5 }` (JSON/ZON), `.num(5)`
+  (libgen, previews). Zig defaults of union fields become `.num(5)`.
   Fields must take different kinds of values (int/float/number count as one,
   struct/map/explicit union as objects, opaque types by identity), share no
   init or enum literal name, and can't be any/optional/void/nothing
@@ -403,7 +427,7 @@ os: lib.module{ value: "linux", members{ theme: "dark" } }
   diagnostics, hover shows "Schema: <type>", the default and the schema doc;
   completion offers the missing fields of the object at the cursor (with
   type and doc, inserting `name: ` or `name{`) and, after `name: ` /
-  `name: .`, enum values, union fields without payload, `true`/`false` and
+  `name: .`, enum values, union fields (`.none`, `.num($0)`), `true`/`false` and
   `null`. While the document has syntax errors, only the root `use`
   directives are evaluated (`Eval.evaluateDirectives`) so the schema stays.
 - Go to definition: document names locally; members of library files in
@@ -420,7 +444,8 @@ os: lib.module{ value: "linux", members{ theme: "dark" } }
   offers `math.max`.
 - Hover on enum literals and inits (`.safe`, `.file(...)`) shows the init
   and doc from the expected type; arguments of init calls get the init's
-  parameter types. Expected types offer their inits as completions; opaque
+  parameter types. Expected types offer their inits as completions (an
+  opaque type also those of the types it converts from); opaque
   values (also unknown ones, and results of declared functions) complete
   methods plus the fields of `value_type`.
 - Functions and struct fields are inserted as snippets with the closing

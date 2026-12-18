@@ -38,6 +38,7 @@ const Type = value_types.Type;
 const Unit = value_types.Unit;
 const Function = value_types.Function;
 const Context = value_types.Context;
+const Opaque = value_types.Opaque;
 const Error = value_types.Error;
 
 /// The `lib` library: `lib.function`, `lib.unit`, `lib.module`.
@@ -51,13 +52,13 @@ pub fn createLibLibrary(gpa: Allocator) Allocator.Error!Module {
     try lib.put(gpa, "unit", .{ .function = &unit_fn }, "`unit{ dimension: \"length\", factor: 0.001 }` declares a unit; `factor` is in base units.");
     try lib.put(gpa, "module", .{ .function = &module_fn }, "`module{ value: v, members{ ... } }`: a module that is also a value.");
     try lib.put(gpa, "opaque", .{ .function = &opaque_fn },
-        \\`opaque{ inits{ ... }, methods{ ... }, value: T }` declares an opaque type that the
+        \\`opaque{ decls{ ... }, methods{ ... }, value: T }` declares an opaque type that the
         \\program implements in Zig. Inits return the type, methods get the value first;
         \\`lib.self` stands for the type inside its own declaration, `name: lib.opaque_constant`
-        \\in `inits{ ... }` declares a constant of the type.
+        \\in `decls{ ... }` declares a constant of the type.
     );
     try lib.put(gpa, "self", .{ .type = &self_type }, "The opaque type being declared, inside `lib.opaque{ ... }`.");
-    try lib.put(gpa, "opaque_constant", .{ .type = &opaque_constant_type }, "In `lib.opaque{ inits{ name: lib.opaque_constant } }`: a constant of the type, made by the program (`.name`).");
+    try lib.put(gpa, "opaque_constant", .{ .type = &opaque_constant_type }, "In `lib.opaque{ decls{ name: lib.opaque_constant } }`: a constant of the type, made by the program (`.name`).");
     return lib;
 }
 
@@ -114,11 +115,14 @@ const unit_options: Type = .{ .kind = .{ .@"struct" = &.{
 } } };
 const optional_object: Type = .optional(&.map(&any_function));
 const opaque_options: Type = .{ .kind = .{ .@"struct" = &.{
-    .{ .name = "inits", .type = &optional_object, .doc = "Ways to create a value: `{ file: lib.function{ params: [types.string] } }`. They return the type." },
+    .{ .name = "decls", .type = &optional_object, .doc = "Ways to create a value: `{ file: lib.function{ params: [types.string] } }`. They return the type." },
     .{ .name = "methods", .type = &optional_object, .doc = "Methods: `{ join: lib.function{ params: [types.string], returns: lib.self } }`. The value is passed first." },
     .{ .name = "value", .type = &optional_type, .doc = "The type of the value view: what `x.field`, output and `==` use." },
+    .{ .name = "from", .type = &optional_list, .doc = "Types the program converts into this type, e.g. `[types.string]`: a string can be given where the type is expected, and their inits can be used." },
+    .{ .name = "to", .type = &optional_list, .doc = "Types the program converts this type into, e.g. `[types.string]` for `\"$x\"`." },
     .{ .name = "doc", .type = &optional_string, .doc = "The documentation. Default: the field's `///` comments." },
 } } };
+
 const module_options: Type = .{ .kind = .{ .@"struct" = &.{
     .{ .name = "value", .type = &optional_any, .doc = "The module's own value, used where the module is used as a value." },
     .{ .name = "members", .type = &optional_any, .doc = "The members, like the fields of a library file." },
@@ -249,15 +253,17 @@ fn makeUnit(ctx: *Context, args: []const Value) Error!Value {
 
 fn makeOpaque(ctx: *Context, args: []const Value) Error!Value {
     const arg = try ctx.expectSingleArg(struct {
-        inits: []const Value.Field = &.{},
+        decls: []const Value.Field = &.{},
         methods: []const Value.Field = &.{},
         value: ?*const Type = null,
+        from: []const *const Type = &.{},
+        to: []const *const Type = &.{},
         doc: []const u8 = "",
     }, args);
     // Created first, so `lib.self` can point to it.
     const t = try ctx.arena.create(Type);
-    const inits = try ctx.arena.alloc(Type.Member, arg.inits.len);
-    for (arg.inits, inits) |f, *out| {
+    const decls = try ctx.arena.alloc(Type.Member, arg.decls.len);
+    for (arg.decls, decls) |f, *out| {
         // `name: lib.opaque_constant`: a constant of the type, made by the program.
         const v = f.value.resolved();
         if (v == .type and v.type == &opaque_constant_type) {
@@ -276,8 +282,22 @@ fn makeOpaque(ctx: *Context, args: []const Value) Error!Value {
         @memcpy(params[1..], declared.params);
         out.* = .{ .name = f.name, .doc = f.value.function.doc, .value = try declareFunction(ctx, params, declared.rest, declared.returns, f.value.function.doc, t) };
     }
-    t.* = .@"opaque"("", arg.doc, inits, .{ .methods = methods, .value_type = arg.value });
+    // Declared only: converting gives a value known when the program runs.
+    const coercions = try ctx.arena.alloc(Opaque.Coercion, arg.from.len + arg.to.len);
+    for (arg.from, coercions[0..arg.from.len]) |from, *out| out.* = .from(selfOr(from, t), declaredCoercion);
+    for (arg.to, coercions[arg.from.len..]) |to, *out| out.* = .to(selfOr(to, t), declaredCoercion);
+    t.* = .@"opaque"("", arg.doc, decls, .{ .methods = methods, .value_type = arg.value, .coercions = coercions });
     return .{ .type = t };
+}
+
+fn selfOr(t: *const Type, self: *const Type) *const Type {
+    return if (t == &self_type) self else t;
+}
+
+/// A coercion of a library file: only its types are known
+/// (`schema.coerce` gives the result its type).
+fn declaredCoercion(_: *Context, _: Value) Error!Value {
+    return .{ .unknown = &.any };
 }
 
 /// The declaration of an init or method: a `lib.function` without `is`.
@@ -419,7 +439,7 @@ fn annotateType(arena: Allocator, tree: *const Ast, sema: *const Sema, t: *const
             try schema.annotateFields(arena, tree, sema, tree.containerItems(object), fields, path, 0);
             continue;
         }
-        const members = if (std.mem.eql(u8, option_name, "inits")) t.inits else if (std.mem.eql(u8, option_name, "methods")) info.methods else continue;
+        const members = if (std.mem.eql(u8, option_name, "decls")) t.decls else if (std.mem.eql(u8, option_name, "methods")) info.methods else continue;
         if (tags[value] != .object) continue;
         for (tree.containerItems(value)) |item| {
             if (tags[item] != .field) continue;
@@ -659,6 +679,33 @@ test "lambdas as run are checked against params and returns" {
     _ = try env.loadLibrary("use lib, use types\nf: lib.function{ params: [types.int], returns: types.string, is: [n] => \"$n\" }");
 }
 
+test "opaque types that convert from and into other types" {
+    var env: TestEnv = undefined;
+    try env.init();
+    defer env.deinit();
+    const tools = try env.loadLibrary(
+        \\use lib, use types
+        \\Src: lib.opaque{ from: [types.string], to: [types.string] }
+        \\open: lib.function{ params: [Src], returns: types.string }
+        \\text: lib.function{ params: [types.string], returns: types.string }
+        \\make: lib.function{ params: [], returns: Src }
+    );
+    const src_type = tools.get("Src").?.value.type;
+    const coercions = src_type.kind.@"opaque".coercions;
+    try testing.expectEqual(@as(usize, 2), coercions.len);
+    try testing.expect(coercions[0].kind == .from and coercions[0].type.kind == .string);
+    try testing.expect(coercions[1].kind == .to and coercions[1].type.kind == .string);
+
+    // A string where a `Src` is expected, a `Src` where a string is.
+    const result = try env.run(tools,
+        \\use tools
+        \\a: tools.open("x")
+        \\b: tools.text(tools.make())
+    );
+    for (result.errors) |err| std.debug.print("{s}\n", .{err.message});
+    try testing.expectEqual(@as(usize, 0), result.errors.len);
+}
+
 test "opaque types declared in a library file" {
     var env: TestEnv = undefined;
     try env.init();
@@ -667,7 +714,7 @@ test "opaque types declared in a library file" {
         \\use lib, use types
         \\/// A file system path.
         \\Path: lib.opaque{
-        \\  inits{ file: lib.function{ params: [types.string], doc: "A file." } },
+        \\  decls{ file: lib.function{ params: [types.string], doc: "A file." } },
         \\  methods{ join: lib.function{ params: [types.string], returns: lib.self } },
         \\  value: types.struct{ dir: types.string, name: types.string },
         \\}

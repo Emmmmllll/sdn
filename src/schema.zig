@@ -25,6 +25,7 @@ const Sema = @import("Sema.zig");
 const Eval = @import("Eval.zig");
 const Module = @import("Module.zig");
 const value_types = @import("Value.zig");
+const Opaque = value_types.Opaque;
 const Value = value_types.Value;
 const Type = value_types.Type;
 const Unit = value_types.Unit;
@@ -99,9 +100,22 @@ pub fn compatible(actual: *const Type, expected: *const Type) bool {
         .optional => |child| actual.kind == .optional or compatible(actual, child),
         .number => actual.kind == .int or actual.kind == .float or actual.kind == .number,
         .float => actual.kind == .float or actual.kind == .int,
-        .@"opaque" => actual == expected,
-        else => std.meta.activeTag(actual.kind) == std.meta.activeTag(expected.kind),
+        .@"opaque" => actual == expected or convertsFrom(expected, actual) or convertsTo(actual, expected),
+        else => std.meta.activeTag(actual.kind) == std.meta.activeTag(expected.kind) or convertsTo(actual, expected),
     };
+}
+
+/// Whether the opaque type `t` has a `from` coercion for values of `from`.
+fn convertsFrom(t: *const Type, from: *const Type) bool {
+    for (t.kind.@"opaque".coercions) |c| if (c.kind == .from and compatible(from, c.type)) return true;
+    return false;
+}
+
+/// Whether `t` is an opaque type with a `to` coercion into `into`.
+fn convertsTo(t: *const Type, into: *const Type) bool {
+    if (t.kind != .@"opaque") return false;
+    for (t.kind.@"opaque".coercions) |c| if (c.kind == .to and c.type.sameAs(into)) return true;
+    return false;
 }
 
 const list_fn: value_types.Function = .{ .call = makeList, .params = &.{&.type}, .returns = &.type };
@@ -273,10 +287,10 @@ pub fn implicitConflict(fields: []const Type.Field) ?Conflict {
         if (shape == .invalid) return .{ .first = i, .second = i };
         for (fields[0..i], 0..) |other, j| {
             if (shapeOf(other.type) == shape and (shape != .@"opaque" or other.type == f.type)) return .{ .first = j, .second = i };
-            for (f.type.inits) |init| if (other.type.findInit(init.name) != null or hasEnumName(other.type, init.name)) {
+            for (f.type.decls) |init| if (other.type.findInitDecl(init.name) != null or hasEnumName(other.type, init.name)) {
                 return .{ .first = j, .second = i, .init = init.name };
             };
-            if (f.type.kind == .@"enum") for (f.type.kind.@"enum") |name| if (other.type.findInit(name) != null) {
+            if (f.type.kind == .@"enum") for (f.type.kind.@"enum") |name| if (other.type.findInitDecl(name) != null) {
                 return .{ .first = j, .second = i, .init = name };
             };
         }
@@ -290,32 +304,77 @@ fn hasEnumName(t: *const Type, name: []const u8) bool {
     return false;
 }
 
-/// The field of an implicit union that takes `value`, or null.
-pub fn memberFor(fields: []const Type.Field, value: Value) ?*const Type.Field {
-    const v = value.resolved();
-    const wanted: Shape = switch (v) {
+fn shapeOfValue(v: Value) ?Shape {
+    return switch (v) {
         .bool => .bool,
         .string => .string,
         .int, .float => .number,
         .list => .list,
-        .object => .object,
+        .object, .@"union" => .object,
         .enum_literal => .enum_literal,
         .quantity => .quantity,
         .type => .type,
         .function => .function,
         .@"opaque" => .@"opaque",
-        else => return null,
+        else => null,
     };
-    for (fields) |*f| {
-        if (shapeOf(f.type) != wanted) continue;
-        if (wanted == .@"opaque" and f.type != v.@"opaque".type) continue;
-        return f;
-    }
+}
+
+/// Whether a value of the type `t` (from `shapeOf`) takes `v`.
+fn takes(t: *const Type, v: Value) bool {
+    const wanted = shapeOfValue(v) orelse return false;
+    if (shapeOf(t) == wanted) return wanted != .@"opaque" or t == v.@"opaque".typePtr();
     // Strings also name enum values; `.tag` a field of an explicit union.
-    if (v == .string or v == .enum_literal) for (fields) |*f| {
-        if (f.type.kind == .@"enum" or (v == .enum_literal and f.type.kind == .@"union" and f.type.explicit)) return f;
+    return switch (v) {
+        .string => t.kind == .@"enum",
+        .enum_literal => t.kind == .@"enum" or (t.kind == .@"union" and t.explicit),
+        else => false,
     };
+}
+
+/// The field of an implicit union that takes `value`, or null. A field of
+/// the value's kind first, then an opaque field that converts from it.
+pub fn memberFor(fields: []const Type.Field, value: Value) ?*const Type.Field {
+    const v = value.resolved();
+    for (fields) |*f| if (shapeOfValue(v) != null and shapeOf(f.type) == shapeOfValue(v).? and takes(f.type, v)) return f;
+    for (fields) |*f| if (takes(f.type, v)) return f;
+    for (fields) |*f| if (coercionFor(f.type, v) != null) return f;
     return null;
+}
+
+/// How `value` converts into `t`: a `from` coercion of the opaque type `t`
+/// for the value's kind, or a `to` coercion of an opaque value for `t`.
+/// Null if it needs none (already of type `t`) or there is none.
+pub fn coercionFor(t: *const Type, value: Value) ?*const Opaque.Coercion {
+    const v = value.resolved();
+    if (v == .@"opaque") {
+        if (v.@"opaque".typePtr() == t) return null;
+        for (v.@"opaque".info().coercions) |*c| if (c.kind == .to and c.type.sameAs(t)) return c;
+    }
+    if (t.kind != .@"opaque") return null;
+    for (t.kind.@"opaque".coercions) |*c| {
+        if (c.kind == .from and c.type != t and takes(c.type, v)) return c;
+    }
+    return null;
+}
+
+/// Converts `value` into `t` with `c` (from `coercionFor`). A `from`
+/// coercion gets the value after it met the type it converts from. A
+/// coercion of a library file gives a value of `t` known when the program
+/// runs.
+pub fn coerce(ctx: *Context, c: *const Opaque.Coercion, value: Value, t: *const Type) Error!Value {
+    const input = if (c.kind == .from) try resolveInits(ctx, value, c.type, .fail) else value;
+    var inner = ctx.*;
+    inner.message = null;
+    const result = c.coerce(&inner, input) catch |err| {
+        ctx.message = inner.message;
+        return err;
+    };
+    if (result == .unknown and result.unknown.kind == .any) return .{ .unknown = t };
+    if (ctx.unknown_seen) |seen| if (!seen.* and !try ctx.isKnown(result)) {
+        seen.* = true;
+    };
+    return result;
 }
 
 /// "a string or Source", for messages.
@@ -410,7 +469,7 @@ pub fn describe(t: *const Type) []const u8 {
         .list => "a list",
         .optional => "an optional value",
         .@"struct" => "an object",
-        .@"union" => if (t.explicit) "an object with one field" else "a value of one of the union's types",
+        .@"union" => if (t.explicit) "a union value (`.name(value)`)" else "a value of one of the union's types",
         .quantity => "a quantity",
         .void => "no value",
         .type => "a type",
@@ -426,32 +485,43 @@ pub fn describe(t: *const Type) []const u8 {
 pub const data_source: Type = .@"opaque"(
     "DataSource",
     "Where data comes from: `.file(\"path\")`.",
-    &.{.{ .name = "file", .value = .{ .function = &file_fn }, .doc = "`.file(\"path\")`: a file, relative to the document that names it." }},
-    .{ .value = sourceView, .value_type = &.string },
+    &.{
+        .{
+            .name = "file",
+            .value = .{ .function = &file_fn },
+            .doc = "`.file(\"path\")`: a file, relative to the document that names it.",
+        },
+    },
+    .{
+        .coercions = &.{
+            .to(&.string, &sourceView),
+        },
+        .value_type = &.string,
+    },
 );
 
 const file_fn: value_types.Function = .{ .call = makeFile, .params = &.{&.string}, .returns = &data_source };
 
-const Source = struct { path: []const u8 };
+const Source = struct {
+    pub const sdn_type = &data_source;
+    path: []const u8,
+};
 
 fn makeFile(ctx: *Context, args: []const Value) Error!Value {
     const path = try ctx.expectSingleArg([]const u8, args);
-    const source = try ctx.arena.create(Source);
-    source.* = .{ .path = path };
-    const o = try ctx.arena.create(value_types.Opaque);
-    o.* = .{ .type = &data_source, .userdata = source };
+    const o = try ctx.makeOpaque(Source, .{ .path = path });
     return .{ .@"opaque" = o };
 }
 
-fn sourceView(_: *Context, self: *const value_types.Opaque) Error!Value {
-    const source: *const Source = @ptrCast(@alignCast(self.userdata.?));
+fn sourceView(_: *Context, val: Value) Error!Value {
+    const source: *const Source = @ptrCast(@alignCast(val.@"opaque".userdata.?));
     return .{ .string = source.path };
 }
 
 /// The path of a `DataSource` value, or null if `value` isn't one.
 pub fn sourcePath(value: Value) ?[]const u8 {
     const v = value.resolved();
-    if (v != .@"opaque" or v.@"opaque".type != &data_source) return null;
+    if (v != .@"opaque" or v.@"opaque".typePtr() != &data_source) return null;
     const source: *const Source = @ptrCast(@alignCast(v.@"opaque".userdata.?));
     return source.path;
 }
@@ -462,6 +532,7 @@ pub fn sourcePath(value: Value) ?[]const u8 {
 pub fn resolveInits(ctx: *Context, value: Value, t: *const Type, missing: Missing) Error!Value {
     if (try resolveInit(ctx, value, t, missing)) |created| return created;
     const v = value.resolved();
+    if (coercionFor(t, v)) |c| return coerce(ctx, c, v, t);
     switch (t.kind) {
         .optional => |inner| return if (v == .null) v else resolveInits(ctx, v, inner, missing),
         .list => |item| if (v == .list) {
@@ -474,11 +545,13 @@ pub fn resolveInits(ctx: *Context, value: Value, t: *const Type, missing: Missin
             for (fields) |*f| f.value = try resolveInits(ctx, f.value, item, missing);
             return .{ .object = fields };
         },
-        .@"union" => |fields| if (!t.explicit) if (memberFor(fields, v)) |f| return resolveInits(ctx, v, f.type, missing),
+        .@"union" => |fields| if (!t.explicit) if (memberFor(fields, v)) |f|
+            return resolveInits(ctx, v, f.type, missing),
         .@"struct" => |struct_fields| if (v == .object) {
             const fields = try ctx.arena.dupe(Value.Field, v.object);
             for (fields) |*f| for (struct_fields) |sf| {
-                if (std.mem.eql(u8, sf.name, f.name)) f.value = try resolveInits(ctx, f.value, sf.type, missing);
+                if (std.mem.eql(u8, sf.name, f.name))
+                    f.value = try resolveInits(ctx, f.value, sf.type, missing);
             };
             return .{ .object = fields };
         },
@@ -511,10 +584,16 @@ pub fn resolveInit(ctx: *Context, value: Value, t: *const Type, missing: Missing
     errdefer if (ctx.at == null and value == .init_call) {
         ctx.at = value.init_call.at;
     };
-    const init = target.findInit(name) orelse {
+    const init = target.findInitDecl(name) orelse {
+        // `.file("x")` for a field of an explicit union: `.name` alone
+        // stays an enum literal (a field without payload).
+        if (args != null and target.kind == .@"union" and target.explicit) {
+            for (target.kind.@"union") |f| if (std.mem.eql(u8, f.name, name)) return try unionValue(ctx, f, args.?, missing);
+        }
         // An enum literal may be a value of an enum type instead.
         if (args == null or missing == .keep) return null;
         if (target.isImplicitUnion()) return ctx.fail("none of {s} has an init '{s}'", .{ try describeAlloc(ctx.arena, target), name });
+        if (target.kind == .@"union") return ctx.fail("the union has no field '{s}'", .{name});
         return ctx.fail("{s} has no init '{s}'", .{ describe(target), name });
     };
     if (init.value == .function) {
@@ -531,10 +610,31 @@ pub fn resolveInit(ctx: *Context, value: Value, t: *const Type, missing: Missing
             }
             break :blk resolved;
         } else raw_args;
-        return try ctx.callFunction(function, call_args);
+        return try convertResult(ctx, try ctx.callFunction(function, call_args), target, missing);
     }
     if (args != null) return ctx.fail("'{s}' of {s} is a constant, not a function", .{ name, describe(target) });
-    return init.value;
+    return try convertResult(ctx, init.value, target, missing);
+}
+
+/// The result of an init of a type `target` converts from (or of a field
+/// of an implicit union) converted into `target`.
+fn convertResult(ctx: *Context, result: Value, target: *const Type, missing: Missing) Error!Value {
+    if (result != .@"opaque") return result;
+    return resolveInits(ctx, result, target, missing);
+}
+
+/// `.name(value)` for the field `f` of an explicit union; `.name()` for a
+/// field without payload.
+fn unionValue(ctx: *Context, f: Type.Field, args: []const Value, missing: Missing) Error!Value {
+    const val = try ctx.arena.create(Value);
+    if (f.type.kind == .void) {
+        if (args.len != 0) return ctx.fail("'{s}' has no payload, use .{s}", .{ f.name, f.name });
+        val.* = .null;
+    } else {
+        if (args.len != 1) return ctx.fail("expected 1 argument for '{s}', found {d}", .{ f.name, args.len });
+        val.* = try resolveInits(ctx, args[0], f.type, missing);
+    }
+    return .{ .@"union" = .{ .name = f.name, .val = val } };
 }
 
 // ---------------------------------------------------------------------------
@@ -718,6 +818,18 @@ const Checker = struct {
             };
             if (created) |new| v = new.resolved();
         }
+        // Converted by the program: a string where a `Source` is expected.
+        if (coercionFor(t, v)) |coercion| {
+            var ctx: Context = .{ .arena = c.arena };
+            v = (coerce(&ctx, coercion, v, t) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.CallFailed => {
+                    try c.issue("{s}", .{ctx.message orelse "the conversion failed"});
+                    c.issues.items[c.issues.items.len - 1].at = ctx.at;
+                    return v;
+                },
+            }).resolved();
+        }
         // Only known when the program runs: only its type can be checked.
         if (v == .unknown) {
             if (!compatible(v.unknown, t)) try c.issue("expected {s}, found {s} (known when the program runs)", .{ try describeAlloc(c.arena, t), describe(v.unknown) });
@@ -800,29 +912,45 @@ const Checker = struct {
                     };
                     return c.check(v, member.type);
                 }
-                if (v == .enum_literal) {
-                    for (fields) |field| {
-                        if (field.type.kind == .void and std.mem.eql(u8, field.name, v.enum_literal)) return v;
-                    }
-                    try c.issue("'.{s}' is not a field without payload", .{v.enum_literal});
-                    return v;
+                switch (v) {
+                    .enum_literal => |name| {
+                        for (fields) |field| {
+                            if (field.type.kind == .void and std.mem.eql(u8, field.name, name)) return v;
+                        }
+                        try c.issue("'.{s}' is not a field without payload", .{name});
+                        return v;
+                    },
+                    .@"union" => |u| {
+                        for (fields) |field| {
+                            if (!std.mem.eql(u8, field.name, u.name)) continue;
+                            try c.path.append(c.arena, .{ .field = u.name });
+                            defer _ = c.path.pop();
+                            const val = try c.arena.create(Value);
+                            val.* = try c.check(u.val.*, field.type);
+                            return .{ .@"union" = .{ .name = u.name, .val = val } };
+                        }
+                        try c.issue("unknown field '{s}'", .{u.name});
+                        return v;
+                    },
+                    .object => |fs| {
+                        if (fs.len != 1) {
+                            try c.issue("expected an object with exactly one field, found {d} fields", .{v.object.len});
+                            return v;
+                        }
+                        const f = fs[0];
+                        for (fields) |field| {
+                            if (!std.mem.eql(u8, field.name, f.name)) continue;
+                            try c.path.append(c.arena, .{ .field = f.name });
+                            defer _ = c.path.pop();
+                            const val = try c.arena.create(Value);
+                            val.* = try c.check(f.value, field.type);
+                            return .{ .@"union" = .{ .name = f.name, .val = val } };
+                        }
+                        try c.issue("unknown field '{s}'", .{f.name});
+                        return v;
+                    },
+                    else => return c.mismatch(t, v),
                 }
-                if (v != .object) return c.mismatch(t, v);
-                if (v.object.len != 1) {
-                    try c.issue("expected an object with exactly one field, found {d} fields", .{v.object.len});
-                    return v;
-                }
-                const f = v.object[0];
-                for (fields) |field| {
-                    if (!std.mem.eql(u8, field.name, f.name)) continue;
-                    try c.path.append(c.arena, .{ .field = f.name });
-                    defer _ = c.path.pop();
-                    const fields_out = try c.arena.alloc(Value.Field, 1);
-                    fields_out[0] = .{ .name = f.name, .value = try c.check(f.value, field.type), .doc = f.doc };
-                    return .{ .object = fields_out };
-                }
-                try c.issue("unknown field '{s}'", .{f.name});
-                return v;
             },
             .quantity => |q| {
                 if (v != .quantity) return c.mismatch(t, v);
@@ -857,7 +985,7 @@ const Checker = struct {
             },
             .nothing => return .null,
             .@"opaque" => {
-                if (v == .@"opaque" and v.@"opaque".type == t) return v;
+                if (v == .@"opaque" and v.@"opaque".typePtr() == t) return v;
                 if (v == .init_call) {
                     try c.issue("{s} has no init '{s}'", .{ describe(t), v.init_call.name });
                     return v;

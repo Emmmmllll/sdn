@@ -371,8 +371,7 @@ fn valueOf(comptime F: type, comptime v: F) ?Value {
                 if (FT == void) break :blk if (isExplicit(F)) .{ .enum_literal = name } else null;
                 const payload = valueOf(FT, @field(v, name)) orelse break :blk null;
                 if (!isExplicit(F)) break :blk payload;
-                const fields: [1]Value.Field = .{.{ .name = name, .value = payload }};
-                break :blk .{ .object = &fields };
+                break :blk .{ .@"union" = .{ .name = name, .val = staticValue(payload) } };
             }
             break :blk null;
         },
@@ -591,7 +590,7 @@ test "defaults of all kinds" {
     const text = try @import("libgen.zig").generateSchema(arena.allocator(), schemaOf(S), &.{});
     for ([_][]const u8{
         "orelse .none",
-        "orelse { file: \"a.txt\" }",
+        "orelse .file(\"a.txt\")",
         "orelse 3\n",
         "orelse [ \"x\", 1 ]",
         "orelse \"ab\"",
@@ -712,7 +711,7 @@ pub const Converter = struct {
             if (comptime hasFromSdnValue(T)) {
                 return try T.fromSdnValue(c, raw);
             }
-            if (v == .@"opaque" and v.@"opaque".type == T.sdn_type) {
+            if (v == .@"opaque" and v.@"opaque".typePtr() == T.sdn_type) {
                 const result = T.fromOpaque(v.@"opaque");
                 if (@typeInfo(@TypeOf(result)) != .error_union) return result;
                 return result catch |err| c.fail("cannot read {s}: {t}", .{ T.sdn_type.name, err });
@@ -788,6 +787,18 @@ pub const Converter = struct {
                 if (info.tag_type == null) @compileError("sdn.eval: untagged union " ++ @typeName(T) ++ " is not supported");
                 return switch (value) {
                     .object => |fields| c.convertUnion(T, info, fields),
+                    .@"union" => |u| inline for (info.field_names, info.field_types) |name, F| {
+                        if (std.mem.eql(u8, name, u.name)) {
+                            try c.path.append(c.work, .{ .field = u.name });
+                            defer _ = c.path.pop();
+                            if (F == void) {
+                                if (u.val.* != .null) return c.fail("'{s}' has no payload, use .{s}", .{ name, name });
+                                return @unionInit(T, name, {});
+                            }
+                            return @unionInit(T, name, try c.convert(F, u.val.*));
+                        }
+                    } else return c.fail("{s} has no field '{s}'", .{ @typeName(T), u.name }),
+
                     .enum_literal => |name| blk: {
                         inline for (info.field_names, info.field_types) |field_name, F| {
                             if (F == void and std.mem.eql(u8, field_name, name)) break :blk @unionInit(T, field_name, {});
@@ -796,7 +807,7 @@ pub const Converter = struct {
                             c.fail("{s} has no field without payload named '{s}'", .{ @typeName(T), name });
                     },
                     .init_call => |call| c.callDecl(T, info.decl_names, call.*),
-                    else => c.mismatch("an object with one field", value),
+                    else => c.mismatch("a union value (`.name(value)`) or an object with one field", value),
                 };
             },
             .pointer => |info| {
@@ -1153,7 +1164,77 @@ test "unions" {
     try check("b: .none", .none);
     try check("b{ file: \"x.log\" }", .file);
     try check("b{ none{} }", .none);
+    // `.name(value)`, `.name()` for a field without payload.
+    try check("b: .file(\"x.log\")", .file);
+    try check("b: .none()", .none);
     try expectEvalErrorContains(struct { b: B }, "b{ file: \"a\", none: null }", "b: expected an object with exactly one field");
+    try expectEvalErrorContains(struct { b: B }, "b: .nope(1)", "Backend has no function 'nope' that returns it");
+    try expectEvalErrorContains(struct { b: B }, "b: .none(1)", "'none' has no payload, use .none");
+    try expectEvalErrorContains(struct { b: B }, "b: .file()", "expected 1 argument for 'file', found 0");
+    // The document can read the payload.
+    const parsed = try eval(struct { b: B, name: []const u8 }, testing.allocator, "b: .file(\"x.log\")\nname: b.file", .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("x.log", parsed.value.name);
+}
+
+/// An opaque type that converts from strings and `DataSource` values, and
+/// into strings.
+const CoercedSource = struct {
+    path: []const u8,
+
+    pub const sdn_type = &source_type;
+    const source_type: Type = .@"opaque"("Src", "A source.", &.{}, .{ .coercions = &.{
+        .from(&.string, fromString),
+        .from(&@import("schema.zig").data_source, fromDataSource),
+        .to(&.string, toString),
+    } });
+
+    pub fn fromOpaque(o: *const value_types.Opaque) CoercedSource {
+        return @as(*const CoercedSource, @ptrCast(@alignCast(o.userdata.?))).*;
+    }
+
+    fn fromString(ctx: *value_types.Context, v: Value) value_types.Error!Value {
+        if (v.string.len == 0) return ctx.fail("a source needs a path", .{});
+        return .{ .@"opaque" = try ctx.makeOpaque(CoercedSource, .{ .path = v.string }) };
+    }
+
+    fn fromDataSource(ctx: *value_types.Context, v: Value) value_types.Error!Value {
+        const path = @import("schema.zig").sourcePath(v).?;
+        return .{ .@"opaque" = try ctx.makeOpaque(CoercedSource, .{ .path = try std.fmt.allocPrint(ctx.arena, "file:{s}", .{path}) }) };
+    }
+
+    fn toString(_: *value_types.Context, v: Value) value_types.Error!Value {
+        return .{ .string = fromOpaque(v.@"opaque").path };
+    }
+};
+
+test "opaque types convert from and into other types" {
+    const C = struct {
+        a: CoercedSource,
+        b: CoercedSource,
+        text: []const u8,
+        as_string: []const u8,
+        list: []const CoercedSource = &.{},
+    };
+    const parsed = try eval(C, testing.allocator,
+        \\a: "x.txt"
+        \\b: .file("y.txt")
+        \\text: "from $a"
+        \\as_string: b
+        \\list: ["z", .file("w")]
+    , .{});
+    defer parsed.deinit();
+    const v = parsed.value;
+    try testing.expectEqualStrings("x.txt", v.a.path);
+    // `.file` is an init of `DataSource`, which converts into the type.
+    try testing.expectEqualStrings("file:y.txt", v.b.path);
+    try testing.expectEqualStrings("from x.txt", v.text);
+    try testing.expectEqualStrings("file:y.txt", v.as_string);
+    try testing.expectEqualStrings("z", v.list[0].path);
+    try testing.expectEqualStrings("file:w", v.list[1].path);
+
+    try expectEvalErrorContains(C, "a: \"\"\nb: \"x\"\ntext: \"\"\nas_string: \"\"", "a source needs a path");
+    try expectEvalErrorContains(C, "a: 1\nb: \"x\"\ntext: \"\"\nas_string: \"\"", "a: expected Src, found an integer");
 }
 
 test "error messages point at the field" {

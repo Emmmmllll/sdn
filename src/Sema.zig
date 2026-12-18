@@ -394,7 +394,7 @@ const Analyzer = struct {
                     // Constant objects are checked at runtime.
                     .object => {},
                     // `T.file`: an init of the type.
-                    .type => |t| if (t.findInit(name) == null) {
+                    .type => |t| if (t.findInitDecl(name) == null) {
                         try a.errors.append(a.gpa, .{ .tag = .no_members, .token = name_token, .kind = "a type" });
                     },
                     else => if (methods.receiverOf(m.value) == null or methods.find(methods.receiverOf(m.value).?, name) == null) {

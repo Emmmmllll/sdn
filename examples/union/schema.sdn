@@ -1,0 +1,5 @@
+use types
+
+value: types.union{
+  num: types.int,
+}
